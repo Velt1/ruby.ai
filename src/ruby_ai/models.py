@@ -817,7 +817,8 @@ class Restorer:
                 pass
 
         gpu_raw = cpu_tensor.to(device=self.device_info.device, non_blocking=True)
-        tensor = gpu_raw.permute(0, 3, 1, 2).to(dtype=self.dtype).div_(scale_max)
+        # Scale before casting: 65535 (pure white) overflows to infinity in float16.
+        tensor = gpu_raw.permute(0, 3, 1, 2).to(torch.float32).div_(scale_max).to(self.dtype)
         if self.use_channels_last:
             tensor = tensor.contiguous(memory_format=torch.channels_last)
 
@@ -888,7 +889,7 @@ class Restorer:
             if stabilizer is not None:
                 blended = stabilizer.process_batch(blended, reference)
 
-            scaled = blended.clamp(0.0, 1.0).mul(scale_max).round().permute(0, 2, 3, 1)
+            scaled = blended.float().clamp(0.0, 1.0).mul(scale_max).round().permute(0, 2, 3, 1)
             if is_u16:
                 out_np = (
                     scaled.to(dtype=torch.int32, device="cpu")

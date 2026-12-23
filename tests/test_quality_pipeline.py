@@ -258,6 +258,32 @@ def test_restorer_progressive_oom_cascade_falls_back_cleanly(tmp_path: Path, mon
     assert len(attempts) >= 2
 
 
+def test_pure_white_16bit_frame_survives_half_precision(monkeypatch) -> None:
+    """65535 overflows float16; white pixels used to turn whole frames black on NVIDIA GPUs."""
+    restorer = Restorer.__new__(Restorer)
+    restorer.device_info = DeviceInfo(
+        device=torch.device("cpu"), backend="cpu", name="CPU", default_fp16=False
+    )
+    restorer.dtype = torch.float16
+    restorer.scale = 1
+    restorer.use_channels_last = False
+    restorer._oom_fallback_tile_size = None
+    restorer._oom_fallback_tile_batch_size = None
+    seen: list[torch.Tensor] = []
+
+    def identity(x: torch.Tensor, **_kwargs) -> tuple[torch.Tensor, int, int]:
+        seen.append(x)
+        return x, 0, 1
+
+    monkeypatch.setattr(restorer, "_infer_with_oom_cascade", identity)
+    frame = np.full((32, 32, 3), 65535, dtype=np.uint16)
+    out = restorer.restore_batch(
+        [frame], ai_strength=1.0, tile_size=0, tile_overlap=0, keep_color=False
+    )
+    assert torch.isfinite(seen[0]).all() and seen[0].max() == 1.0
+    assert out[0].min() >= 65000
+
+
 def test_16bit_pipe_upscale_geometry_and_pro_codecs(tmp_path: Path) -> None:
     # 1. Upscale target dimensions
     assert resolve_target_dimensions(720, 1280, 2160, allow_upscale=True, model_scale=2) == (
