@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -472,6 +473,65 @@ def _make_status_callback(
     return _on_status
 
 
+_EMPTY_PREVIEW_PAIR: dict[str, str | None] = {
+    "before_frame_png": None,
+    "after_frame_png": None,
+    "before_video_path": None,
+}
+
+
+def _build_preview_pair(
+    input_path: Path,
+    output_path: Path,
+    preview_dir: Path,
+    *,
+    start_sec: float | None,
+    duration_sec: float | None,
+    hdr_to_sdr: bool,
+) -> dict[str, str | None]:
+    """Create the before/after media of an export; whatever fails stays None."""
+    pair = dict(_EMPTY_PREVIEW_PAIR)
+    try:
+        src_info = probe_video(input_path)
+        out_info = probe_video(output_path)
+        target_w, target_h = out_info.display_width, out_info.display_height
+        mid_out = max(0.05, out_info.duration * 0.5) if out_info.duration > 0 else 0.0
+        before_file = preview_dir / "before_frame.png"
+        after_file = preview_dir / "after_frame.png"
+        _extract_single_frame(
+            input_path,
+            before_file,
+            timestamp_sec=(start_sec or 0.0) + mid_out,
+            max_height=None,
+            scale_w=target_w,
+            scale_h=target_h,
+        )
+        _extract_single_frame(output_path, after_file, timestamp_sec=mid_out, max_height=None)
+        pair["before_frame_png"] = str(before_file)
+        pair["after_frame_png"] = str(after_file)
+
+        # Avoid re-encoding full-length comparison baselines on long exports (>45s).
+        if out_info.duration <= 45.0:
+            before_video_file = preview_dir / "before_video.mp4"
+            encode_baseline_lanczos(
+                input_path,
+                before_video_file,
+                target_w=target_w,
+                target_h=target_h,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                fast_preview=True,
+                hdr_to_sdr=hdr_to_sdr,
+                is_hdr=src_info.is_hdr,
+                color_transfer=src_info.color_transfer,
+            )
+            pair["before_video_path"] = str(before_video_file)
+    except Exception:
+        # Never fail an already-completed export due to optional preview extraction.
+        pass
+    return pair
+
+
 def _handle_enhance(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     from ruby_ai.pipeline import enhance_video
     from ruby_ai.resume import ExportCheckpoint
@@ -527,55 +587,17 @@ def _handle_enhance(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
         checkpoint=checkpoint,
     )
 
-    before_png: str | None = None
-    after_png: str | None = None
-    before_video_path: str | None = None
+    pair: dict[str, str | None] = dict(_EMPTY_PREVIEW_PAIR)
     if payload.get("extract_preview_pair", True):
         status_cb("preview_pair", "Erstelle Vorher/Nachher-Vergleichsbilder…", None)
-        try:
-            src_info = probe_video(input_path)
-            out_info = probe_video(result.output_path)
-            mid_out = max(0.05, out_info.duration * 0.5) if out_info.duration > 0 else 0.0
-            mid_in = (start_sec or 0.0) + mid_out
-            preview_dir = _preview_cache_dir() / job_id
-            before_file = preview_dir / "before_frame.png"
-            after_file = preview_dir / "after_frame.png"
-            _extract_single_frame(
-                input_path,
-                before_file,
-                timestamp_sec=mid_in,
-                max_height=None,
-                scale_w=result.target_width,
-                scale_h=result.target_height,
-            )
-            _extract_single_frame(
-                result.output_path,
-                after_file,
-                timestamp_sec=mid_out,
-                max_height=None,
-            )
-            before_png = str(before_file)
-            after_png = str(after_file)
-
-            # Avoid re-encoding full-length comparison baselines on long exports (>45s).
-            if out_info.duration <= 45.0:
-                before_video_file = preview_dir / "before_video.mp4"
-                encode_baseline_lanczos(
-                    input_path,
-                    before_video_file,
-                    target_w=result.target_width,
-                    target_h=result.target_height,
-                    start_sec=start_sec,
-                    duration_sec=duration_sec,
-                    fast_preview=True,
-                    hdr_to_sdr=config.hdr_to_sdr,
-                    is_hdr=src_info.is_hdr,
-                    color_transfer=src_info.color_transfer,
-                )
-                before_video_path = str(before_video_file)
-        except Exception:
-            # Never fail an already-completed export due to optional preview extraction.
-            pass
+        pair = _build_preview_pair(
+            input_path,
+            result.output_path,
+            _preview_cache_dir() / job_id,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            hdr_to_sdr=config.hdr_to_sdr,
+        )
 
     file_size_bytes = result.output_path.stat().st_size if result.output_path.is_file() else 0
     try:
@@ -605,9 +627,7 @@ def _handle_enhance(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
             "file_size_bytes": file_size_bytes,
             "total_bitrate_kbps": round(total_kbps, 1),
             "video_bitrate_kbps": round(video_kbps, 1),
-            "before_frame_png": before_png,
-            "after_frame_png": after_png,
-            "before_video_path": before_video_path,
+            **pair,
         },
     )
 
@@ -877,12 +897,92 @@ def _handle_interrupted(payload: dict[str, Any], emitter: BridgeEmitter) -> None
     emitter.emit("result", data=list_interrupted(_resume_dir()))
 
 
+_VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+_EXPORT_NAME = re.compile(r"(?P<source>.+)_ruby_(?P<preset>[a-z0-9-]+?)(?:_\d+)?", re.IGNORECASE)
+
+
+def _find_export_source(output_path: Path) -> Path | None:
+    """Find the original next to an export through the names that ruby.ai gives its files."""
+    match = _EXPORT_NAME.fullmatch(output_path.stem)
+    if match is None:
+        return None
+    source = match["source"].lower()
+    videos = [
+        path
+        for path in sorted(output_path.parent.iterdir())
+        if path.suffix.lower() in _VIDEO_SUFFIXES and path != output_path
+    ]
+    # Queued exports with colliding names carry the original's extension: clip_mov_ruby_fast.mp4
+    for with_suffix in (False, True):
+        for path in videos:
+            name = f"{path.stem}_{path.suffix[1:]}" if with_suffix else path.stem
+            if name.lower() == source:
+                return path
+    return None
+
+
+def _handle_compare(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    """Rebuild the before/after comparison of an export that was finished earlier."""
+    output_path = Path(str(payload["output_path"])).expanduser()
+    raw_input = payload.get("input_path")
+    input_path = (
+        Path(str(raw_input)).expanduser() if raw_input else _find_export_source(output_path)
+    )
+    if input_path is None:
+        emitter.emit("result", data=None)
+        return
+
+    out_info = probe_video(output_path)
+    stat = output_path.stat()
+    identity = f"{output_path.resolve()}|{stat.st_mtime_ns}|{input_path.resolve()}"
+    key = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    pair = _build_preview_pair(
+        input_path,
+        output_path,
+        _preview_cache_dir() / f"compare_{key}",
+        start_sec=None,
+        duration_sec=out_info.duration or None,
+        hdr_to_sdr=True,
+    )
+    if pair["before_frame_png"] is None:
+        raise RuntimeError("Der Vergleich konnte aus diesen beiden Videos nicht erstellt werden.")
+    total_kbps, video_kbps = probe_bitrate_kbps(output_path)
+    match = _EXPORT_NAME.fullmatch(output_path.stem)
+    emitter.emit(
+        "result",
+        data={
+            "id": f"compare_{key}",
+            "input_path": str(input_path),
+            "preset": match["preset"].lower() if match else "",
+            "finished_at_ms": int(stat.st_mtime * 1000),
+            "result": {
+                "output_path": str(output_path),
+                "frames_processed": out_info.frame_count,
+                "elapsed_sec": 0.0,
+                "fps": 0.0,
+                "device_label": "",
+                "target_width": out_info.display_width,
+                "target_height": out_info.display_height,
+                "model_key": "",
+                "codec_used": out_info.codec_name,
+                "effective_tile_size": None,
+                "batch_size": 1,
+                "file_size_bytes": stat.st_size,
+                "total_bitrate_kbps": total_kbps,
+                "video_bitrate_kbps": video_kbps,
+                **pair,
+            },
+        },
+    )
+
+
 BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "info": _handle_info,
     "diagnose": _handle_diagnose,
     "preflight": _handle_preflight,
     "estimate": _handle_estimate,
     "interrupted": _handle_interrupted,
+    "compare": _handle_compare,
     "probe": _handle_probe,
     "analyze": _handle_analyze,
     "enhance": _handle_enhance,

@@ -535,25 +535,34 @@ export function PreviewStage({
               return (
                 <>
                   <div className="flex flex-wrap items-center gap-3 tabular-nums">
-                    <Badge variant="success">{core.fps.toFixed(2)} fps</Badge>
-                    <span>
-                      <span className="text-muted-foreground">Laufzeit:</span>{" "}
-                      {core.elapsed_sec.toFixed(2)}s ({core.frames_processed} Frames)
-                    </span>
-                    <span>
-                      <span className="text-muted-foreground">Modell:</span> {core.model_key}
-                    </span>
+                    {/* Exports opened from a file carry no measurements. */}
+                    {core.fps > 0 && (
+                      <>
+                        <Badge variant="success">{core.fps.toFixed(2)} fps</Badge>
+                        <span>
+                          <span className="text-muted-foreground">Laufzeit:</span>{" "}
+                          {core.elapsed_sec.toFixed(2)}s ({core.frames_processed} Frames)
+                        </span>
+                        <span>
+                          <span className="text-muted-foreground">Modell:</span> {core.model_key}
+                        </span>
+                      </>
+                    )}
                     <span>
                       <span className="text-muted-foreground">Codec:</span> {core.codec_used}
                     </span>
-                    <span>
-                      <span className="text-muted-foreground">Pipe:</span>{" "}
-                      {core.pipe_bit_depth ?? 8}-Bit
-                    </span>
-                    <span>
-                      <span className="text-muted-foreground">Tiling:</span> {tileLabel} (TB{" "}
-                      {core.effective_tile_batch_size ?? 1}) · Batch {core.batch_size}
-                    </span>
+                    {core.fps > 0 && (
+                      <>
+                        <span>
+                          <span className="text-muted-foreground">Pipe:</span>{" "}
+                          {core.pipe_bit_depth ?? 8}-Bit
+                        </span>
+                        <span>
+                          <span className="text-muted-foreground">Tiling:</span> {tileLabel} (TB{" "}
+                          {core.effective_tile_batch_size ?? 1}) · Batch {core.batch_size}
+                        </span>
+                      </>
+                    )}
                   </div>
                   <div className="flex items-center gap-3 tabular-nums text-muted-foreground">
                     <span>{formatBytes(sizeBytes)}</span>

@@ -10,6 +10,7 @@ import type {
   InterruptedExport,
   JobEvent,
   JobMode,
+  OpenedComparison,
   ResourceWarning,
   RuntimeProgressEvent,
   RuntimeStatus,
@@ -27,6 +28,8 @@ export interface EngineClient {
   checkResources(): Promise<ResourceWarning[]>;
   estimateExports(payload: ExportPayload): Promise<ExportEstimate[]>;
   listInterrupted(discard?: string): Promise<InterruptedExport[]>;
+  /** Resolves to `null` when the original could not be found by its name. */
+  openComparison(outputPath: string, inputPath?: string): Promise<OpenedComparison | null>;
   probeVideo(path: string, maxShortEdge?: number, model?: string): Promise<VideoProbe>;
   analyzeVideo(path: string): Promise<VideoAnalysis>;
   startJob(
@@ -38,7 +41,7 @@ export interface EngineClient {
   deleteCloudKey(): Promise<void>;
   cancelJob(jobId: string): Promise<boolean>;
   subscribeJobEvents(handler: (event: JobEvent) => void): Promise<UnlistenFn>;
-  pickVideoFile(): Promise<string | null>;
+  pickVideoFile(title?: string): Promise<string | null>;
   pickVideoFiles(): Promise<string[]>;
   pickOutputFile(defaultPath?: string): Promise<string | null>;
   pickOutputDir(): Promise<string | null>;
@@ -85,6 +88,12 @@ export class TauriEngineClient implements EngineClient {
 
   async listInterrupted(discard?: string): Promise<InterruptedExport[]> {
     return invoke<InterruptedExport[]>("list_interrupted", { discard });
+  }
+
+  async openComparison(outputPath: string, inputPath?: string): Promise<OpenedComparison | null> {
+    return invoke<OpenedComparison | null>("open_comparison", {
+      payload: { output_path: outputPath, input_path: inputPath ?? null },
+    });
   }
 
   async probeVideo(
@@ -135,8 +144,8 @@ export class TauriEngineClient implements EngineClient {
     });
   }
 
-  async pickVideoFile(): Promise<string | null> {
-    const selected = await open({ multiple: false, directory: false, filters: VIDEO_FILTERS });
+  async pickVideoFile(title?: string): Promise<string | null> {
+    const selected = await open({ title, multiple: false, directory: false, filters: VIDEO_FILTERS });
     return typeof selected === "string" ? selected : null;
   }
 

@@ -6,7 +6,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ruby_ai.bridge import BRIDGE_COMMANDS, BridgeEmitter, run_bridge_command
+from ruby_ai.bridge import (
+    BRIDGE_COMMANDS,
+    BridgeEmitter,
+    _find_export_source,
+    run_bridge_command,
+)
 from ruby_ai.config import EXPORT_TARGETS, PRESETS
 from ruby_ai.ffmpeg import probe_video, require_binary
 from ruby_ai.models import MODEL_REGISTRY
@@ -167,3 +172,38 @@ def test_bridge_probe_analyze_preview_and_enhance_ndjson(tmp_path: Path, monkeyp
     before_probe = probe_video(before_video)
     assert before_probe.codec_name == "h264"
     assert (before_probe.display_width, before_probe.display_height) == (160, 240)
+
+
+def test_bridge_compare_reopens_finished_export(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("RUBY_AI_CACHE_DIR", str(tmp_path / "cache"))
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    src = folder / "clip.mp4"
+    export = folder / "clip_ruby_social-crisp.mp4"
+    _make_synthetic_clip(src)
+    _make_synthetic_clip(export)
+
+    def compare(payload: dict) -> dict:
+        buf = io.StringIO()
+        assert run_bridge_command("compare", payload, emitter=BridgeEmitter(buf)) == 0
+        return _parse_ndjson(buf.getvalue())[-1]["data"]
+
+    data = compare({"output_path": str(export)})
+    assert data["input_path"] == str(src)
+    assert data["preset"] == "social-crisp"
+    for key in ("before_frame_png", "after_frame_png", "before_video_path"):
+        assert Path(data["result"][key]).is_file()
+
+    renamed = folder / "fertig.mp4"
+    export.rename(renamed)
+    assert compare({"output_path": str(renamed)}) is None
+    assert compare({"output_path": str(renamed), "input_path": str(src)})["preset"] == ""
+
+
+def test_find_export_source_handles_queue_names(tmp_path: Path) -> None:
+    for name in ("a.mp4", "a.mov", "b.mov", "a_ruby_fast.mp4"):
+        (tmp_path / name).touch()
+    assert _find_export_source(tmp_path / "a_mov_ruby_fast.mp4") == tmp_path / "a.mov"
+    assert _find_export_source(tmp_path / "b_mov_ruby_upscale-2x_2.mp4") == tmp_path / "b.mov"
+    assert _find_export_source(tmp_path / "missing_ruby_fast.mp4") is None
+    assert _find_export_source(tmp_path / "a.mp4") is None

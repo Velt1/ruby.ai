@@ -16,6 +16,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { engineClient } from "@/lib/engine-client";
 import { explainEngineError } from "@/lib/explain-error";
+import { jobOutputPath, loadHistory, saveHistory } from "@/lib/job-history";
 import { useAppUpdater } from "@/lib/use-updater";
 import { useExportQueue } from "@/lib/use-export-queue";
 import type {
@@ -191,7 +192,7 @@ export function App() {
   const [probeError, setProbeError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
-  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [jobs, setJobs] = useState<JobRecord[]>(loadHistory);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [warnings, setWarnings] = useState<ResourceWarning[]>([]);
@@ -201,7 +202,13 @@ export function App() {
   const [interrupted, setInterrupted] = useState<InterruptedExport[]>([]);
   const probePathRef = useRef<string | null>(null);
   probePathRef.current = probe?.path ?? null;
+  const [opening, setOpening] = useState(false);
+  const loadRequestRef = useRef(0);
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
   const pendingEventsRef = useRef<Map<string, JobEvent[]>>(new Map());
+
+  useEffect(() => saveHistory(jobs), [jobs]);
 
   // An estimate and a warning only apply to the video and settings they were made for.
   useEffect(() => {
@@ -309,6 +316,7 @@ export function App() {
 
   const handleLoadVideo = useCallback(
     async (filePath: string) => {
+      const request = ++loadRequestRef.current;
       setProbing(true);
       setAnalyzing(true);
       setProbeError(null);
@@ -319,19 +327,25 @@ export function App() {
           settings.max_short_edge,
           settings.model
         );
+        if (request !== loadRequestRef.current) return;
         setProbe(probeResult);
+        // Show the new video instead of the comparison of an earlier one.
+        setActiveJobId((id) =>
+          jobsRef.current.some((job) => job.job_id === id && job.status === "running") ? id : null
+        );
         setActiveView("studio");
         setProbing(false);
 
         try {
           const analysisResult = await engineClient.analyzeVideo(filePath);
-          setAnalysis(analysisResult);
+          if (request === loadRequestRef.current) setAnalysis(analysisResult);
         } catch {
-          setAnalysis(null);
+          if (request === loadRequestRef.current) setAnalysis(null);
         } finally {
-          setAnalyzing(false);
+          if (request === loadRequestRef.current) setAnalyzing(false);
         }
       } catch (err) {
+        if (request !== loadRequestRef.current) return;
         setProbeError(err instanceof Error ? err.message : String(err));
         setProbing(false);
         setAnalyzing(false);
@@ -339,6 +353,84 @@ export function App() {
     },
     [settings.max_short_edge, settings.model]
   );
+
+  /** Show a job again together with its video, also after the app was restarted. */
+  const handleOpenJob = async (job: JobRecord) => {
+    setActiveJobId(job.job_id);
+    setProbeError(null);
+    const output = job.status === "completed" ? jobOutputPath(job) : null;
+    if (!output && probe?.path === job.input_path) return;
+
+    const request = ++loadRequestRef.current;
+    const read = (path: string) =>
+      engineClient.probeVideo(path, settings.max_short_edge, settings.model).catch(() => null);
+    setProbing(true);
+    setAnalyzing(false);
+    setAnalysis(null);
+    const [source, result] = await Promise.all([
+      read(job.input_path),
+      output ? read(output) : Promise.resolve(null),
+    ]);
+    if (request !== loadRequestRef.current) return;
+    setProbing(false);
+    setProbe(source ?? result);
+    if (output && !result) {
+      setProbeError(`Der fertige Export wurde verschoben oder gelöscht: ${output}`);
+    } else if (!source) {
+      setProbeError(`Das Originalvideo wurde verschoben oder gelöscht: ${job.input_path}`);
+    }
+  };
+
+  /** Compare an export from disk, e.g. one that was made before the history was kept. */
+  const handleOpenComparison = async () => {
+    const output = await engineClient.pickVideoFile("Fertigen Export auswählen");
+    if (!output) return;
+    setProbeError(null);
+    const known = jobs.find((job) => jobOutputPath(job)?.toLowerCase() === output.toLowerCase());
+    if (known) {
+      await handleOpenJob(known);
+      return;
+    }
+    setOpening(true);
+    try {
+      let opened = await engineClient.openComparison(output);
+      if (!opened) {
+        const original = await engineClient.pickVideoFile("Original zu diesem Export auswählen");
+        if (!original) return;
+        opened = await engineClient.openComparison(output, original);
+      }
+      if (!opened) return;
+      const { id, input_path, preset, finished_at_ms, result } = opened;
+      const job: JobRecord = {
+        job_id: id,
+        mode: "enhance",
+        input_path,
+        filename: input_path.split(/[\\/]/).pop() ?? input_path,
+        preset,
+        model: "",
+        status: "completed",
+        frames_done: result.frames_processed,
+        total_frames: result.frames_processed,
+        percent: 100,
+        fps: 0,
+        elapsed_sec: 0,
+        eta_sec: 0,
+        started_at_ms: finished_at_ms,
+        enhance_result: result,
+      };
+      setJobs((prev) => [job, ...prev.filter((other) => other.job_id !== id)]);
+      await handleOpenJob(job);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const handleRemoveJob = (jobId: string) => {
+    setJobs((prev) => prev.filter((job) => job.job_id !== jobId));
+    setActiveJobId((id) => (id === jobId ? null : id));
+  };
 
   const activeViewRef = useRef(activeView);
   activeViewRef.current = activeView;
@@ -914,7 +1006,13 @@ export function App() {
                   <JobQueueBar
                     jobs={jobs.filter((j) => j.mode !== "transition")}
                     activeJobId={activeJobId}
-                    onSelectJob={setActiveJobId}
+                    onSelectJob={(id) => {
+                      const job = jobs.find((j) => j.job_id === id);
+                      if (job) void handleOpenJob(job);
+                    }}
+                    onRemoveJob={handleRemoveJob}
+                    onOpenComparison={() => void handleOpenComparison()}
+                    opening={opening}
                     onRevealPath={(p) => void handleRevealPath(p)}
                   />
                 </div>

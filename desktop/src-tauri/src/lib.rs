@@ -129,6 +129,12 @@ async fn estimate_exports(state: State<'_, AppState>, payload: Value) -> Result<
     run_bridge(state, "estimate", payload).await
 }
 
+/// Rebuild the before/after comparison of an export that was finished earlier.
+#[tauri::command]
+async fn open_comparison(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    run_bridge(state, "compare", payload).await
+}
+
 /// List exports that can be continued, optionally deleting one of them first.
 #[tauri::command]
 async fn list_interrupted(
@@ -414,6 +420,7 @@ pub fn run() {
             check_resources,
             estimate_exports,
             list_interrupted,
+            open_comparison,
             probe_video,
             analyze_video,
             start_job,

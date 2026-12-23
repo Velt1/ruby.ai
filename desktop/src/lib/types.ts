@@ -262,6 +262,15 @@ export interface InterruptedExport {
   payload: ExportPayload;
 }
 
+/** Comparison rebuilt from a finished export and its original. */
+export interface OpenedComparison {
+  id: string;
+  input_path: string;
+  preset: string;
+  finished_at_ms: number;
+  result: EnhanceJobResult;
+}
+
 export interface ResourceWarning {
   status: "warning";
   title: string;
