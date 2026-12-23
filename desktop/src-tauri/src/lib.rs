@@ -98,16 +98,44 @@ async fn get_engine_info(state: State<'_, AppState>) -> Result<Value, String> {
         .map_err(|err| format!("Bridge task failed: {err}"))?
 }
 
-#[tauri::command]
-async fn run_diagnostics(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+async fn run_bridge(
+    state: State<'_, AppState>,
+    command: &'static str,
+    payload: Value,
+) -> Result<Value, String> {
     let engine = state
         .engine
         .read()
         .map_err(|_| "Engine state lock poisoned".to_string())?
         .clone();
-    tauri::async_runtime::spawn_blocking(move || engine.run_sync_command("diagnose", &payload))
+    tauri::async_runtime::spawn_blocking(move || engine.run_sync_command(command, &payload))
         .await
-        .map_err(|err| format!("Diagnostics task failed: {err}"))?
+        .map_err(|err| format!("Bridge task '{command}' failed: {err}"))?
+}
+
+#[tauri::command]
+async fn run_diagnostics(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    run_bridge(state, "diagnose", payload).await
+}
+
+/// Quick look at memory, power, and VRAM before an export starts.
+#[tauri::command]
+async fn check_resources(state: State<'_, AppState>) -> Result<Value, String> {
+    run_bridge(state, "preflight", json!({})).await
+}
+
+#[tauri::command]
+async fn estimate_exports(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    run_bridge(state, "estimate", payload).await
+}
+
+/// List exports that can be continued, optionally deleting one of them first.
+#[tauri::command]
+async fn list_interrupted(
+    state: State<'_, AppState>,
+    discard: Option<String>,
+) -> Result<Value, String> {
+    run_bridge(state, "interrupted", json!({ "discard": discard })).await
 }
 
 #[tauri::command]
@@ -383,6 +411,9 @@ pub fn run() {
             ensure_runtime_ready,
             get_engine_info,
             run_diagnostics,
+            check_resources,
+            estimate_exports,
+            list_interrupted,
             probe_video,
             analyze_video,
             start_job,

@@ -21,6 +21,19 @@ export function formatDuration(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, "0")}`;
 }
 
+/** Rough waiting time in words, e.g. "36 Min." or "2 Std. 5 Min.". */
+export function formatWait(seconds: number): string {
+  if (seconds < 90) return `${Math.max(1, Math.round(seconds))} Sek.`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} Min.`;
+  const rest = minutes % 60;
+  return `${Math.floor(minutes / 60)} Std.${rest ? ` ${rest} Min.` : ""}`;
+}
+
+export function formatFps(fps: number): string {
+  return fps < 0.1 ? fps.toFixed(3) : fps.toFixed(2);
+}
+
 export function formatBitrate(kbps: number): string {
   if (!Number.isFinite(kbps) || kbps <= 0) return "—";
   if (kbps >= 1000) return `${(kbps / 1000).toFixed(2)} Mbps`;

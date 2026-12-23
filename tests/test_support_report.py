@@ -68,7 +68,7 @@ def test_findings_name_each_cause() -> None:
     early = derive_findings(
         {"model_test": {"fps": 0.5}, "jobs": [{"mode": "enhance", "fps": 0.04, "frames_done": 1}]}
     )
-    assert "steigt am Anfang" in early[-1]["detail"]
+    assert "noch ungenau" in early[-1]["detail"]
 
 
 def test_bridge_diagnose_survives_failing_tests_and_saves_file(tmp_path, monkeypatch) -> None:

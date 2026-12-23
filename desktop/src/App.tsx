@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { AlertCircle } from "lucide-react";
+import { ExportQueueCard } from "@/components/ExportQueueCard";
 import { HeaderBar } from "@/components/HeaderBar";
 import { EngineErrorHint } from "@/components/EngineErrorHint";
 import { JobQueueBar } from "@/components/JobQueueBar";
@@ -16,15 +17,20 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { engineClient } from "@/lib/engine-client";
 import { explainEngineError } from "@/lib/explain-error";
 import { useAppUpdater } from "@/lib/use-updater";
+import { useExportQueue } from "@/lib/use-export-queue";
 import type {
   AppView,
   BenchmarkJobResult,
   EngineInfo,
   EnhanceJobResult,
+  ExportEstimate,
+  ExportPayload,
+  InterruptedExport,
   JobEvent,
   JobMode,
   JobRecord,
   PipelineSettings,
+  ResourceWarning,
   RuntimeProgressEvent,
   RuntimeStatus,
   TransitionJobResult,
@@ -187,7 +193,22 @@ export function App() {
 
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [warnings, setWarnings] = useState<ResourceWarning[]>([]);
+  const [estimating, setEstimating] = useState(false);
+  const [estimates, setEstimates] = useState<ExportEstimate[] | null>(null);
+  const [estimateError, setEstimateError] = useState<string | null>(null);
+  const [interrupted, setInterrupted] = useState<InterruptedExport[]>([]);
+  const probePathRef = useRef<string | null>(null);
+  probePathRef.current = probe?.path ?? null;
   const pendingEventsRef = useRef<Map<string, JobEvent[]>>(new Map());
+
+  // An estimate and a warning only apply to the video and settings they were made for.
+  useEffect(() => {
+    setEstimates(null);
+    setEstimateError(null);
+    setWarnings([]);
+  }, [probe?.path, settings.max_short_edge, settings.start_sec, settings.duration_sec]);
 
   const loadEngineInfo = useCallback(async () => {
     setLoadingInfo(true);
@@ -524,90 +545,176 @@ export function App() {
     if (selected) handleUpdateSettings({ reference_path: selected });
   };
 
-  const launchJob = async (mode: JobMode) => {
+  const buildPayload = (inputPath: string): ExportPayload => ({
+    input_path: inputPath,
+    output_path: settings.output_path,
+    preset: settings.preset,
+    start_sec: settings.start_sec,
+    duration_sec: settings.duration_sec,
+    bitrate_kbps: settings.bitrate_kbps,
+    reference_path: settings.reference_path,
+    config: {
+      model: settings.model,
+      export_target: settings.export_target,
+      max_short_edge: settings.max_short_edge,
+      temporal_denoise: settings.temporal_denoise,
+      ai_strength: settings.ai_strength,
+      keep_color: settings.keep_color,
+      recover_details: settings.recover_details,
+      dehalo: settings.dehalo,
+      temporal_consistency: settings.temporal_consistency,
+      scene_change_threshold: settings.scene_change_threshold,
+      sharpen: settings.sharpen,
+      clarity: settings.clarity,
+      deband: settings.deband,
+      grain: settings.grain,
+      hdr_to_sdr: settings.hdr_to_sdr,
+      pipe_bit_depth: settings.pipe_bit_depth,
+      maxrate_kbps: settings.maxrate_kbps,
+      crf: settings.crf,
+      codec: settings.codec,
+      x264_preset: settings.x264_preset,
+      nvenc_preset: settings.nvenc_preset,
+      hwaccel: settings.hwaccel,
+      tile_size: settings.tile_size,
+      tile_overlap: settings.tile_overlap,
+      tile_batch_size: settings.tile_batch_size,
+      tile_blending: settings.tile_blending,
+      batch_size: settings.batch_size,
+      optimize_gpu: settings.optimize_gpu,
+      compile_model: settings.compile_model,
+      async_io: settings.async_io,
+    },
+  });
+
+  const startVideoJob = async (mode: JobMode, payload: ExportPayload) => {
+    const { job_id } = await engineClient.startJob(mode, payload);
+    if (mode === "enhance") exportQueue.markStarted(payload);
+    let record: JobRecord = {
+      job_id,
+      mode,
+      input_path: payload.input_path,
+      filename: payload.input_path.split(/[\\/]/).pop() ?? payload.input_path,
+      preset: payload.preset,
+      model: String(payload.config.model ?? ""),
+      status: "running",
+      frames_done: 0,
+      total_frames: null,
+      percent: 0,
+      fps: 0,
+      elapsed_sec: 0,
+      eta_sec: null,
+      started_at_ms: Date.now(),
+      status_message:
+        mode === "preview" ? "Bereite 2s Social-Vorschau vor…" : "Starte KI-Restauration…",
+    };
+    for (const ev of pendingEventsRef.current.get(job_id) ?? []) {
+      record = applyJobEvent(record, ev);
+    }
+    pendingEventsRef.current.delete(job_id);
+    setJobs((prev) => [record, ...prev]);
+    setActiveJobId(job_id);
+  };
+
+  const exportQueue = useExportQueue(Boolean(runningJob) || estimating, async (item) => {
+    try {
+      await startVideoJob("enhance", item.payload);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  });
+
+  const launchPreview = async () => {
     if (!probe || runningJob) return;
     setProbeError(null);
-
-    const payload = {
-      input_path: probe.path,
-      output_path: mode === "enhance" ? settings.output_path : undefined,
-      preset: settings.preset,
-      start_sec: settings.start_sec,
-      duration_sec:
-        mode === "preview"
-          ? (settings.duration_sec ?? Math.min(2.0, Math.max(0.5, probe.duration || 2.0)))
-          : settings.duration_sec,
-      bitrate_kbps: settings.bitrate_kbps,
-      reference_path: settings.reference_path,
-      config: {
-        model: settings.model,
-        export_target: settings.export_target,
-        max_short_edge: settings.max_short_edge,
-        temporal_denoise: settings.temporal_denoise,
-        ai_strength: settings.ai_strength,
-        keep_color: settings.keep_color,
-        recover_details: settings.recover_details,
-        dehalo: settings.dehalo,
-        temporal_consistency: settings.temporal_consistency,
-        scene_change_threshold: settings.scene_change_threshold,
-        sharpen: settings.sharpen,
-        clarity: settings.clarity,
-        deband: settings.deband,
-        grain: settings.grain,
-        hdr_to_sdr: settings.hdr_to_sdr,
-        pipe_bit_depth: settings.pipe_bit_depth,
-        maxrate_kbps: settings.maxrate_kbps,
-        crf: settings.crf,
-        codec: settings.codec,
-        x264_preset: settings.x264_preset,
-        nvenc_preset: settings.nvenc_preset,
-        hwaccel: settings.hwaccel,
-        tile_size: settings.tile_size,
-        tile_overlap: settings.tile_overlap,
-        tile_batch_size: settings.tile_batch_size,
-        tile_blending: settings.tile_blending,
-        batch_size: settings.batch_size,
-        optimize_gpu: settings.optimize_gpu,
-        compile_model: settings.compile_model,
-        async_io: settings.async_io,
-      },
-    };
-
     try {
-      const { job_id } = await engineClient.startJob(mode, payload);
-      let record: JobRecord = {
-        job_id,
-        mode,
-        input_path: probe.path,
-        filename: probe.filename,
-        preset: settings.preset,
-        model: settings.model,
-        status: "running",
-        frames_done: 0,
-        total_frames: null,
-        percent: 0,
-        fps: 0,
-        elapsed_sec: 0,
-        eta_sec: null,
-        started_at_ms: Date.now(),
-        status_message:
-          mode === "preview"
-            ? "Bereite 2s Social-Vorschau vor…"
-            : "Starte KI-Restauration…",
-      };
-      const buffered = pendingEventsRef.current.get(job_id);
-      if (buffered && buffered.length > 0) {
-        pendingEventsRef.current.delete(job_id);
-        for (const ev of buffered) {
-          record = applyJobEvent(record, ev);
-        }
-      }
-      setJobs((prev) => [record, ...prev]);
-      setActiveJobId(job_id);
+      await startVideoJob("preview", {
+        ...buildPayload(probe.path),
+        output_path: undefined,
+        duration_sec:
+          settings.duration_sec ?? Math.min(2.0, Math.max(0.5, probe.duration || 2.0)),
+      });
     } catch (err) {
       setProbeError(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const launchExport = async (skipCheck = false) => {
+    if (!probe || runningJob || checking) return;
+    setProbeError(null);
+    setWarnings([]);
+    const payload = buildPayload(probe.path);
+    if (!skipCheck) {
+      setChecking(true);
+      try {
+        const found = await engineClient.checkResources();
+        setWarnings(found);
+        if (found.length > 0) return;
+      } catch {
+        // The check only helps; it must never prevent an export.
+      } finally {
+        setChecking(false);
+      }
+    }
+    try {
+      await startVideoJob("enhance", payload);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const estimateExports = async () => {
+    if (!probe || runningJob) return;
+    const path = probe.path;
+    setEstimating(true);
+    setEstimates(null);
+    setEstimateError(null);
+    try {
+      const result = await engineClient.estimateExports(buildPayload(path));
+      if (probePathRef.current === path) setEstimates(result);
+    } catch (err) {
+      setEstimateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEstimating(false);
+    }
+  };
+
+  const enqueueCurrent = () => {
+    if (!probe) return;
+    exportQueue.enqueue([buildPayload(probe.path)]);
+    // A chosen output file belongs to this one video only.
+    setSettings((prev) => ({ ...prev, output_path: null }));
+    if (runningJob) exportQueue.setActive(true);
+  };
+
+  const enqueueFiles = async () => {
+    const files = await engineClient.pickVideoFiles();
+    if (files.length === 0) return;
+    exportQueue.enqueue(
+      files.map((file) => ({
+        ...buildPayload(file),
+        output_path: null,
+        start_sec: null,
+        duration_sec: null,
+      }))
+    );
+    if (runningJob) exportQueue.setActive(true);
+  };
+
+  const refreshInterrupted = useCallback(async (discard?: string) => {
+    try {
+      setInterrupted(await engineClient.listInterrupted(discard));
+    } catch {
+      setInterrupted([]);
+    }
+  }, []);
+
+  const engineReady = engineInfo !== null;
+  const isRunning = Boolean(runningJob);
+  useEffect(() => {
+    if (engineReady && !isRunning) void refreshInterrupted();
+  }, [engineReady, isRunning, refreshInterrupted]);
 
   const launchTransition = async (payload: TransitionPayload, label: string) => {
     if (runningJob) return;
@@ -637,6 +744,8 @@ export function App() {
   };
 
   const handleCancelJob = async (jobId: string) => {
+    // Whoever stops an export does not expect the next one to start right away.
+    exportQueue.setActive(false);
     await engineClient.cancelJob(jobId);
   };
 
@@ -788,6 +897,20 @@ export function App() {
                       onRevealPath={(p) => void handleRevealPath(p)}
                     />
                   </main>
+                  <ExportQueueCard
+                    queue={exportQueue.queue}
+                    active={exportQueue.active}
+                    interrupted={runningJob || estimating ? [] : interrupted}
+                    onSetActive={exportQueue.setActive}
+                    onRemove={exportQueue.remove}
+                    onResume={(item) => {
+                      setInterrupted((prev) => prev.filter((other) => other.id !== item.id));
+                      void startVideoJob("enhance", item.payload).catch((err) =>
+                        setProbeError(err instanceof Error ? err.message : String(err))
+                      );
+                    }}
+                    onDiscard={(id) => void refreshInterrupted(id)}
+                  />
                   <JobQueueBar
                     jobs={jobs.filter((j) => j.mode !== "transition")}
                     activeJobId={activeJobId}
@@ -808,8 +931,18 @@ export function App() {
                   onUpdateSettings={handleUpdateSettings}
                   onPickOutput={() => void handlePickOutput()}
                   onPickReference={() => void handlePickReference()}
-                  onStartPreview={() => void launchJob("preview")}
-                  onStartExport={() => void launchJob("enhance")}
+                  checking={checking}
+                  warnings={warnings}
+                  estimates={estimates}
+                  estimating={estimating}
+                  estimateError={estimateError}
+                  onStartPreview={() => void launchPreview()}
+                  onStartExport={() => void launchExport()}
+                  onConfirmExport={() => void launchExport(true)}
+                  onDismissWarnings={() => setWarnings([])}
+                  onEstimate={() => void estimateExports()}
+                  onEnqueue={enqueueCurrent}
+                  onEnqueueFiles={() => void enqueueFiles()}
                   onCancel={() => {
                     if (runningJob) void handleCancelJob(runningJob.job_id);
                   }}

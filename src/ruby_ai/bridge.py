@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import fields
 from pathlib import Path
@@ -393,6 +394,15 @@ def _handle_analyze(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     )
 
 
+def _resume_dir() -> Path:
+    return _preview_cache_dir().parent / "resume"
+
+
+# The displayed speed covers recent frames only, so that it reacts to changes within seconds.
+_SPEED_WINDOW_SEC = 20.0
+_SPEED_WINDOW_MIN_FRAMES = 4
+
+
 def _make_progress_callback(
     emitter: BridgeEmitter,
     *,
@@ -401,16 +411,25 @@ def _make_progress_callback(
 ) -> Callable[[int, int | None], None]:
     started = time.perf_counter()
     last_emit = 0.0
+    recent: deque[tuple[float, int]] = deque()
 
     def _on_progress(frames_done: int, total_frames: int | None) -> None:
         nonlocal last_emit
         now = time.perf_counter()
+        recent.append((now, frames_done))
+        while (
+            len(recent) > _SPEED_WINDOW_MIN_FRAMES + 1
+            and now - recent[1][0] >= _SPEED_WINDOW_SEC
+        ):
+            recent.popleft()
         is_final = total_frames is not None and frames_done >= total_frames
         if not is_final and (now - last_emit) < 0.15:
             return
         last_emit = now
         elapsed = max(1e-6, now - started)
-        fps = frames_done / elapsed
+        # Loading the model is not counted: the first report is only the starting point.
+        first_time, first_frames = recent[0]
+        fps = (frames_done - first_frames) / max(1e-6, now - first_time)
         percent = (
             min(100.0, (frames_done / total_frames) * 100.0)
             if total_frames and total_frames > 0
@@ -428,7 +447,7 @@ def _make_progress_callback(
             frames_done=frames_done,
             total_frames=total_frames,
             percent=round(percent, 1) if percent is not None else None,
-            fps=round(fps, 2),
+            fps=round(fps, 2 if fps >= 0.1 else 3),
             elapsed_sec=round(elapsed, 2),
             eta_sec=round(eta_sec, 1) if eta_sec is not None else None,
         )
@@ -455,6 +474,7 @@ def _make_status_callback(
 
 def _handle_enhance(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     from ruby_ai.pipeline import enhance_video
+    from ruby_ai.resume import ExportCheckpoint
 
     job_id = str(payload.get("job_id") or "job")
     raw_input = payload.get("input_path")
@@ -486,6 +506,15 @@ def _handle_enhance(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     )
 
     status_cb = _make_status_callback(emitter, job_id=job_id)
+    checkpoint = ExportCheckpoint(
+        _resume_dir(),
+        input_path,
+        output_path,
+        config,
+        start_sec=start_sec,
+        duration_sec=duration_sec,
+        meta={key: value for key, value in payload.items() if key != "job_id"},
+    )
     result = enhance_video(
         input_path,
         output_path,
@@ -495,6 +524,7 @@ def _handle_enhance(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
         show_progress=False,
         on_progress=_make_progress_callback(emitter, job_id=job_id, stage="enhance"),
         on_status=status_cb,
+        checkpoint=checkpoint,
     )
 
     before_png: str | None = None
@@ -805,9 +835,54 @@ def _handle_diagnose(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     )
 
 
+def _handle_preflight(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    del payload
+    from ruby_ai.preflight import check_resources
+
+    emitter.emit("result", data=check_resources())
+
+
+def _handle_estimate(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    from ruby_ai.preflight import estimate_exports
+
+    _, current = _build_enhance_config(payload)
+    selected = str(payload.get("preset") or "social-crisp")
+    # Other profiles keep the technical settings but bring their own look and model.
+    shared = {
+        name: getattr(current, name)
+        for name in ("max_short_edge", "codec", "hwaccel", "tile_size", "optimize_gpu")
+    }
+    variants = {selected: current}
+    for profile in PROFILE_METADATA:
+        key = profile["key"]
+        if profile["primary"] and key != selected:
+            variants[key] = EnhanceConfig.from_preset(key, **shared)
+    start, duration = payload.get("start_sec"), payload.get("duration_sec")
+    emitter.emit(
+        "result",
+        data=estimate_exports(
+            Path(str(payload["input_path"])),
+            variants,
+            start_sec=float(start) if start is not None else None,
+            duration_sec=float(duration) if duration is not None else None,
+        ),
+    )
+
+
+def _handle_interrupted(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    from ruby_ai.resume import discard_interrupted, list_interrupted
+
+    if discard := payload.get("discard"):
+        discard_interrupted(_resume_dir(), str(discard))
+    emitter.emit("result", data=list_interrupted(_resume_dir()))
+
+
 BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "info": _handle_info,
     "diagnose": _handle_diagnose,
+    "preflight": _handle_preflight,
+    "estimate": _handle_estimate,
+    "interrupted": _handle_interrupted,
     "probe": _handle_probe,
     "analyze": _handle_analyze,
     "enhance": _handle_enhance,

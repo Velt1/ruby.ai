@@ -18,7 +18,7 @@ import { BeforeAfterSlider } from "@/components/BeforeAfterSlider";
 import { VideoDropzone } from "@/components/VideoDropzone";
 import { engineClient } from "@/lib/engine-client";
 import type { JobRecord, VideoAnalysis, VideoProbe } from "@/lib/types";
-import { formatBitrate, formatBytes, formatDuration } from "@/lib/utils";
+import { formatBitrate, formatBytes, formatDuration, formatFps, formatWait } from "@/lib/utils";
 
 interface PreviewStageProps {
   probe: VideoProbe | null;
@@ -312,8 +312,11 @@ export function PreviewStage({
               <span className="text-xs text-muted-foreground tabular-nums">
                 {activeJob.frames_done}
                 {activeJob.total_frames ? ` / ${activeJob.total_frames}` : ""} Frames ·{" "}
-                {activeJob.fps.toFixed(2)} fps · {liveElapsedSec.toFixed(1)}s
-                {activeJob.eta_sec != null ? ` · ETA ${activeJob.eta_sec.toFixed(0)}s` : ""}
+                {activeJob.fps > 0 ? `${formatFps(activeJob.fps)} fps` : "Tempo wird gemessen"} ·{" "}
+                {formatDuration(liveElapsedSec)}
+                {activeJob.eta_sec != null
+                  ? ` · noch etwa ${formatWait(activeJob.eta_sec)}`
+                  : ""}
               </span>
               <Button
                 type="button"

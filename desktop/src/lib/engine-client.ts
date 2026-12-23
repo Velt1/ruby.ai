@@ -5,8 +5,12 @@ import type {
   DiagnosticsPayload,
   DiagnosticsResult,
   EngineInfo,
+  ExportEstimate,
+  ExportPayload,
+  InterruptedExport,
   JobEvent,
   JobMode,
+  ResourceWarning,
   RuntimeProgressEvent,
   RuntimeStatus,
   TransitionPayload,
@@ -14,29 +18,20 @@ import type {
   VideoProbe,
 } from "./types";
 
-export interface StartJobPayload {
-  input_path: string;
-  output_path?: string | null;
-  output_dir?: string | null;
-  preset: string;
-  start_sec?: number | null;
-  duration_sec?: number | null;
-  bitrate_kbps?: number;
-  reference_path?: string | null;
-  config: Record<string, unknown>;
-}
-
 export interface EngineClient {
   getRuntimeStatus(): Promise<RuntimeStatus>;
   ensureRuntimeReady(forceReinstall?: boolean): Promise<RuntimeStatus>;
   subscribeRuntimeEvents(handler: (event: RuntimeProgressEvent) => void): Promise<UnlistenFn>;
   getEngineInfo(): Promise<EngineInfo>;
   runDiagnostics(payload: DiagnosticsPayload): Promise<DiagnosticsResult>;
+  checkResources(): Promise<ResourceWarning[]>;
+  estimateExports(payload: ExportPayload): Promise<ExportEstimate[]>;
+  listInterrupted(discard?: string): Promise<InterruptedExport[]>;
   probeVideo(path: string, maxShortEdge?: number, model?: string): Promise<VideoProbe>;
   analyzeVideo(path: string): Promise<VideoAnalysis>;
   startJob(
     mode: JobMode,
-    payload: StartJobPayload | TransitionPayload
+    payload: ExportPayload | TransitionPayload
   ): Promise<{ job_id: string }>;
   hasCloudKey(): Promise<boolean>;
   setCloudKey(key: string): Promise<void>;
@@ -44,11 +39,16 @@ export interface EngineClient {
   cancelJob(jobId: string): Promise<boolean>;
   subscribeJobEvents(handler: (event: JobEvent) => void): Promise<UnlistenFn>;
   pickVideoFile(): Promise<string | null>;
+  pickVideoFiles(): Promise<string[]>;
   pickOutputFile(defaultPath?: string): Promise<string | null>;
   pickOutputDir(): Promise<string | null>;
   revealInExplorer(path: string): Promise<void>;
   toMediaUrl(path: string | null | undefined): string | null;
 }
+
+const VIDEO_FILTERS = [
+  { name: "Video", extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v"] },
+];
 
 export class TauriEngineClient implements EngineClient {
   async getRuntimeStatus(): Promise<RuntimeStatus> {
@@ -73,6 +73,18 @@ export class TauriEngineClient implements EngineClient {
 
   async runDiagnostics(payload: DiagnosticsPayload): Promise<DiagnosticsResult> {
     return invoke<DiagnosticsResult>("run_diagnostics", { payload });
+  }
+
+  async checkResources(): Promise<ResourceWarning[]> {
+    return (await invoke<{ warnings: ResourceWarning[] }>("check_resources")).warnings;
+  }
+
+  async estimateExports(payload: ExportPayload): Promise<ExportEstimate[]> {
+    return invoke<ExportEstimate[]>("estimate_exports", { payload });
+  }
+
+  async listInterrupted(discard?: string): Promise<InterruptedExport[]> {
+    return invoke<InterruptedExport[]>("list_interrupted", { discard });
   }
 
   async probeVideo(
@@ -105,7 +117,7 @@ export class TauriEngineClient implements EngineClient {
 
   async startJob(
     mode: JobMode,
-    payload: StartJobPayload | TransitionPayload
+    payload: ExportPayload | TransitionPayload
   ): Promise<{ job_id: string }> {
     return invoke<{ job_id: string }>("start_job", {
       mode,
@@ -124,17 +136,12 @@ export class TauriEngineClient implements EngineClient {
   }
 
   async pickVideoFile(): Promise<string | null> {
-    const selected = await open({
-      multiple: false,
-      directory: false,
-      filters: [
-        {
-          name: "Video",
-          extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v"],
-        },
-      ],
-    });
+    const selected = await open({ multiple: false, directory: false, filters: VIDEO_FILTERS });
     return typeof selected === "string" ? selected : null;
+  }
+
+  async pickVideoFiles(): Promise<string[]> {
+    return (await open({ multiple: true, directory: false, filters: VIDEO_FILTERS })) ?? [];
   }
 
   async pickOutputFile(defaultPath?: string): Promise<string | null> {

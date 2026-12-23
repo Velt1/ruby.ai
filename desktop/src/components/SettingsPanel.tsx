@@ -4,8 +4,11 @@ import {
   ChevronDown,
   Eye,
   FolderOutput,
+  ListPlus,
+  Loader2,
   Play,
   SlidersHorizontal,
+  Timer,
   Sparkles,
   Square,
   Wand2,
@@ -33,11 +36,13 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import type {
   EngineInfo,
+  ExportEstimate,
   PipelineSettings,
+  ResourceWarning,
   VideoAnalysis,
   VideoProbe,
 } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, formatWait } from "@/lib/utils";
 
 interface SettingsPanelProps {
   engineInfo: EngineInfo | null;
@@ -45,6 +50,11 @@ interface SettingsPanelProps {
   analysis: VideoAnalysis | null;
   settings: PipelineSettings;
   isRunning: boolean;
+  checking: boolean;
+  warnings: ResourceWarning[];
+  estimates: ExportEstimate[] | null;
+  estimating: boolean;
+  estimateError: string | null;
   onSelectPreset: (presetKey: string) => void;
   onSelectExportTarget: (targetKey: string) => void;
   onApplyAutoEstimate: () => void;
@@ -53,6 +63,11 @@ interface SettingsPanelProps {
   onPickReference: () => void;
   onStartPreview: () => void;
   onStartExport: () => void;
+  onConfirmExport: () => void;
+  onDismissWarnings: () => void;
+  onEstimate: () => void;
+  onEnqueue: () => void;
+  onEnqueueFiles: () => void;
   onCancel: () => void;
 }
 
@@ -105,6 +120,11 @@ export function SettingsPanel({
   analysis,
   settings,
   isRunning,
+  checking,
+  warnings,
+  estimates,
+  estimating,
+  estimateError,
   onSelectPreset,
   onSelectExportTarget,
   onApplyAutoEstimate,
@@ -113,6 +133,11 @@ export function SettingsPanel({
   onPickReference,
   onStartPreview,
   onStartExport,
+  onConfirmExport,
+  onDismissWarnings,
+  onEstimate,
+  onEnqueue,
+  onEnqueueFiles,
   onCancel,
 }: SettingsPanelProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -727,6 +752,103 @@ export function SettingsPanel({
 
       {/* Topaz-style Dual Action Footer */}
       <div className="border-t bg-card/80 p-4 space-y-2">
+        {(estimates || estimateError) && (
+          <div className="space-y-1 rounded-md border bg-background/60 p-2.5 text-[11px]">
+            {estimateError && <p className="break-words text-destructive">{estimateError}</p>}
+            {estimates?.map((item) => (
+              <div
+                key={item.preset}
+                className={cn(
+                  "flex justify-between gap-2",
+                  item.preset === settings.preset ? "font-semibold" : "text-muted-foreground"
+                )}
+              >
+                <span className="truncate">
+                  {engineInfo?.profiles.find((p) => p.key === item.preset)?.label ?? item.preset}
+                </span>
+                <span className="shrink-0 tabular-nums">
+                  {item.seconds != null
+                    ? `etwa ${formatWait(item.seconds)}`
+                    : "Modell noch nicht geladen"}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+        {warnings.length > 0 && !isRunning && (
+          <Alert variant="warning">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertDescription className="space-y-2">
+              {warnings.map((warning) => (
+                <p key={warning.title}>
+                  <strong>{warning.title}.</strong> {warning.detail}
+                </p>
+              ))}
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" size="sm" className="h-7 text-xs" onClick={onStartExport}>
+                  Neu prüfen
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={onConfirmExport}
+                >
+                  Trotzdem starten
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={onDismissWarnings}
+                >
+                  Abbrechen
+                </Button>
+              </div>
+            </AlertDescription>
+          </Alert>
+        )}
+        <div className="flex gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-8 flex-1 gap-1.5 text-xs"
+            disabled={!probe || isRunning || estimating || checking}
+            title="Misst kurz, wie lange dieses Video mit jedem Profil dauert"
+            onClick={onEstimate}
+          >
+            {estimating ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Timer className="h-3.5 w-3.5" />
+            )}
+            {estimating ? "Messe Tempo…" : "Dauer schätzen"}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-8 flex-1 gap-1.5 text-xs"
+            title="Mehrere Videos mit den aktuellen Einstellungen nacheinander exportieren"
+            onClick={onEnqueueFiles}
+          >
+            <ListPlus className="h-3.5 w-3.5" />
+            Mehrere Videos…
+          </Button>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          className="w-full gap-2"
+          disabled={!probe}
+          onClick={onEnqueue}
+        >
+          <ListPlus className="h-4 w-4" />
+          In die Warteschlange
+        </Button>
         {isRunning ? (
           <Button
             type="button"
@@ -743,7 +865,7 @@ export function SettingsPanel({
               type="button"
               variant="secondary"
               className="w-full gap-2"
-              disabled={!probe}
+              disabled={!probe || estimating || checking}
               onClick={onStartPreview}
             >
               <Eye className="h-4 w-4" />
@@ -752,11 +874,15 @@ export function SettingsPanel({
             <Button
               type="button"
               className="w-full gap-2"
-              disabled={!probe}
+              disabled={!probe || estimating || checking}
               onClick={onStartExport}
             >
-              <Play className="h-4 w-4" />
-              Video exportieren
+              {checking ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Play className="h-4 w-4" />
+              )}
+              {checking ? "Prüfe den PC…" : "Video exportieren"}
             </Button>
           </>
         )}

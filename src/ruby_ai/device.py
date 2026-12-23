@@ -150,6 +150,29 @@ def detect_nvidia_gpu_hardware() -> dict[str, Any] | None:
     }
 
 
+def detect_nvidia_free_vram_gb() -> float | None:
+    """Return free VRAM in GiB via nvidia-smi, without the slow PyTorch import side effects."""
+    nvsmi = shutil.which("nvidia-smi")
+    if not nvsmi:
+        return None
+    try:
+        proc = subprocess.run(
+            [nvsmi, "--query-gpu=memory.free", "--format=csv,noheader,nounits", "--id=0"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            creationflags=(
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x0800_0000)
+                if platform.system() == "Windows"
+                else 0
+            ),
+        )
+        return round(float(proc.stdout.strip()) / 1024, 1)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def resolve_auto_tiling_plan(
     device_info: DeviceInfo,
     width: int,

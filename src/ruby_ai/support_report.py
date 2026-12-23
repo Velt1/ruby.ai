@@ -6,6 +6,8 @@ string is stripped of user names, computer names, file names, and paths first.
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import json
 import os
 import platform
@@ -41,12 +43,17 @@ _WINDOWS_PATH = re.compile(r"(?:\\\\|\b[A-Za-z]:[\\/])[^\"'<>|\r\n]*")
 _UNIX_HOME = re.compile(r"/(?:home|Users)/[^\"'<>|\r\n]*")
 
 # CIM class names are the same on every Windows language, unlike `Get-Counter` paths.
-_WINDOWS_FACTS = """
+WINDOWS_FACTS = """
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
 $os = Get-CimInstance Win32_OperatingSystem
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $bat = Get-CimInstance Win32_Battery | Select-Object -First 1
+$apps = Get-Process | Group-Object ProcessName | ForEach-Object {
+  $gb = ($_.Group | Measure-Object WorkingSet64 -Sum).Sum / 1GB
+  if ($gb -ge 0.5) { @{ process = $_.Name; gb = [math]::Round($gb, 1) } }
+} | Sort-Object { -$_.gb } | Select-Object -First 5
 @{
+  memory_top = @($apps)
   windows = "$($os.Caption) $($os.Version)"
   cpu = $cpu.Name
   cpu_threads = $cpu.NumberOfLogicalProcessors
@@ -127,7 +134,7 @@ def redact(value: Any, private: Iterable[str] = ()) -> Any:
     return walk(value)
 
 
-def _powershell_json(script: str) -> dict[str, Any] | None:
+def powershell_json(script: str) -> dict[str, Any] | None:
     if platform.system() != "Windows":
         return None
     try:
@@ -200,7 +207,7 @@ class GpuSampler:
         self._thread = threading.Thread(target=self._snapshot, daemon=True)
 
     def _snapshot(self) -> None:
-        snapshot = _powershell_json(_WINDOWS_GPU_LOAD)
+        snapshot = powershell_json(_WINDOWS_GPU_LOAD)
         for row in (snapshot or {}).get("memory") or []:
             # The diagnosis itself is a Python process too and must not look like the export.
             row["is_diagnosis"] = row.get("pid") == os.getpid()
@@ -249,8 +256,18 @@ class GpuSampler:
         return {"nvidia": self.nvidia, "windows": self.windows}
 
 
-def _benchmark_model(config: EnhanceConfig, budget_sec: float = 12.0) -> dict[str, Any]:
-    """Time the user's real model and settings on synthetic frames."""
+def measure_model(
+    config: EnhanceConfig,
+    width: int,
+    height: int,
+    *,
+    budget_sec: float = 12.0,
+    observe: bool = True,
+) -> dict[str, Any]:
+    """Time the user's real model and settings on synthetic frames.
+
+    `observe` additionally records what the graphics card does meanwhile.
+    """
     import numpy as np
     import torch
 
@@ -258,6 +275,10 @@ def _benchmark_model(config: EnhanceConfig, budget_sec: float = 12.0) -> dict[st
     from ruby_ai.models import Restorer
 
     device = select_device(config.device)
+    if device.backend == "cuda":
+        # Leftovers of a model measured before would make this one switch to slower tiles.
+        gc.collect()
+        torch.cuda.empty_cache()
     memory = query_cuda_memory_info(device)
     started = time.perf_counter()
     restorer = Restorer(
@@ -288,6 +309,8 @@ def _benchmark_model(config: EnhanceConfig, budget_sec: float = 12.0) -> dict[st
             keep_color=config.keep_color,
             recover_details=config.recover_details,
             dehalo=config.dehalo,
+            temporal_consistency=config.temporal_consistency,
+            scene_change_threshold=config.scene_change_threshold,
         )
         return time.perf_counter() - begin
 
@@ -295,18 +318,22 @@ def _benchmark_model(config: EnhanceConfig, budget_sec: float = 12.0) -> dict[st
     small = 256
     run(small, small)
     small_sec = run(small, small)
-    width = config.max_short_edge // restorer.scale
-    height = width * 16 // 9 // 2 * 2
     estimate = small_sec * width * height / small**2
     result |= {"frame": f"{width}x{height}", "small_frame_sec": round(small_sec, 3)}
     if estimate > budget_sec * 2:
         return result | {"fps": round(1 / estimate, 3), "estimated": True}
 
-    with GpuSampler() as sampler:
+    sampler = GpuSampler()
+    with sampler if observe else contextlib.nullcontext():
         run(width, height)  # Warm-up, not counted.
         times: list[float] = []
         begin = time.perf_counter()
-        while len(times) < 3 or sampler.snapshot_pending:
+        # Fast models need a few more frames until the card reaches its full clock speed.
+        while (
+            len(times) < 3
+            or time.perf_counter() - begin < 2.5
+            or (observe and sampler.snapshot_pending)
+        ):
             times.append(run(width, height))
             if time.perf_counter() - begin > budget_sec:
                 break
@@ -317,11 +344,19 @@ def _benchmark_model(config: EnhanceConfig, budget_sec: float = 12.0) -> dict[st
         "frames": len(times),
         "tile_size": restorer.last_tile_size,
         "tile_batch_size": restorer.last_tile_batch_size,
-        "load": sampler.payload(),
     }
+    if observe:
+        result["load"] = sampler.payload()
     if device.backend == "cuda":
         result["vram_peak_gb"] = round(torch.cuda.max_memory_reserved() / _GIB, 2)
     return result
+
+
+def _benchmark_model(config: EnhanceConfig) -> dict[str, Any]:
+    from ruby_ai.models import get_model_spec_scale
+
+    width = config.max_short_edge // get_model_spec_scale(config.model)
+    return measure_model(config, width, width * 16 // 9 // 2 * 2)
 
 
 def _benchmark_ffmpeg(config: EnhanceConfig) -> dict[str, Any]:
@@ -354,6 +389,42 @@ def _benchmark_ffmpeg(config: EnhanceConfig) -> dict[str, Any]:
     }
 
 
+def resource_warnings(
+    system: dict[str, Any], free_vram_gb: float | None
+) -> list[dict[str, str]]:
+    """Explain everything the user can fix before exporting."""
+    warnings = []
+    free_ram = system.get("ram_free_gb")
+    if free_ram is not None and free_ram < 3.0:
+        top = ", ".join(
+            f"{app['process']} ({app['gb']} GB)" for app in (system.get("memory_top") or [])[:3]
+        )
+        warnings.append(
+            (
+                "Arbeitsspeicher ist fast voll",
+                f"Nur noch {free_ram} von {system.get('ram_total_gb')} GB frei. Der Export kann "
+                "dadurch extrem langsam werden. Bitte Browser und andere Programme schließen."
+                + (f" Am meisten belegen: {top}." if top else ""),
+            )
+        )
+    if system.get("on_battery"):
+        warnings.append(
+            (
+                "Laptop läuft im Akkubetrieb",
+                "Im Akkubetrieb wird die Grafikkarte stark gebremst. Bitte das Netzteil "
+                "anschließen.",
+            )
+        )
+    if free_vram_gb is not None and free_vram_gb < 3.0:
+        warnings.append(
+            (
+                "Zu wenig freier Grafikspeicher",
+                f"Nur {free_vram_gb} GB sind frei. Bitte Spiele, Browser und OBS schließen.",
+            )
+        )
+    return [{"status": "warning", "title": t, "detail": d} for t, d in warnings]
+
+
 def derive_findings(report: dict[str, Any]) -> list[dict[str, str]]:
     """Turn measurements into plain-language causes, most important first."""
     findings: list[dict[str, str]] = []
@@ -375,12 +446,7 @@ def derive_findings(report: dict[str, Any]) -> list[dict[str, str]]:
         if error := (report.get(key) or {}).get("error"):
             add("error", f"{label} fehlgeschlagen", str(error))
 
-    if (report.get("system") or {}).get("on_battery"):
-        add(
-            "warning",
-            "Laptop läuft im Akkubetrieb",
-            "Im Akkubetrieb wird die Grafikkarte stark gebremst. Bitte das Netzteil anschließen.",
-        )
+    findings += resource_warnings(report.get("system") or {}, model.get("vram_free_gb_before"))
     if load.get("throttled"):
         add(
             "warning",
@@ -396,13 +462,6 @@ def derive_findings(report: dict[str, Any]) -> list[dict[str, str]]:
             "Grafikkarte taktet zu niedrig",
             f"Unter Last nur {clock:.0f} von {limit:.0f} MHz. Energieeinstellungen, Netzteil und "
             "Hersteller-Software (Leistungsmodus) prüfen.",
-        )
-    free = model.get("vram_free_gb_before")
-    if free is not None and free < 3.0:
-        add(
-            "warning",
-            "Zu wenig freier Grafikspeicher",
-            f"Vor dem Test waren nur {free} GiB frei. Bitte Spiele, Browser und OBS schließen.",
         )
 
     model_fps, ffmpeg_fps = model.get("fps"), ffmpeg.get("fps")
@@ -425,7 +484,7 @@ def derive_findings(report: dict[str, Any]) -> list[dict[str, str]]:
                     "Letzter Export war langsamer als der Test",
                     f"Export: {job['fps']} fps nach {job.get('frames_done')} Bildern. "
                     + (
-                        "Der Wert enthält das Laden des Modells und steigt am Anfang noch an."
+                        "Nach so wenigen Bildern ist der Wert noch ungenau."
                         if early
                         else "Ein anderes Programm oder das Video selbst bremst vermutlich."
                     ),
@@ -484,7 +543,7 @@ def build_report(
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         "ruby_ai": __version__,
         "app": app or {},
-        "system": _powershell_json(_WINDOWS_FACTS) or {"os": platform.platform()},
+        "system": powershell_json(WINDOWS_FACTS) or {"os": platform.platform()},
         "adapters": [asdict(a) for a in list_display_adapters() or []],
         "nvidia": hardware,
         "gpu_check": diagnose_gpu(hardware).to_payload(),

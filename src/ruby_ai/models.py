@@ -418,6 +418,18 @@ def get_model_spec_scale(
     return int(spec.scale) if spec is not None else 1
 
 
+def is_model_cached(model_ref: str, *, registry: ModelRegistry = MODEL_REGISTRY) -> bool:
+    """Tell whether a model can be loaded without downloading anything."""
+    spec = registry.get(model_ref)
+    if spec is None:
+        return Path(model_ref).expanduser().is_file()
+    source = spec.source
+    if isinstance(source, HuggingFaceSource):
+        cached = try_to_load_from_cache(repo_id=source.repo_id, filename=source.filename)
+        return isinstance(cached, str) and Path(cached).is_file()
+    return (get_model_cache_dir() / source.filename).is_file()
+
+
 def resolve_model_path(
     model_ref: str,
     *,

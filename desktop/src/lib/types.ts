@@ -238,6 +238,43 @@ export interface PipelineSettings {
   output_path: string | null;
 }
 
+export interface ExportPayload {
+  input_path: string;
+  output_path?: string | null;
+  preset: string;
+  start_sec?: number | null;
+  duration_sec?: number | null;
+  bitrate_kbps?: number;
+  reference_path?: string | null;
+  config: Record<string, unknown>;
+}
+
+export interface QueuedExport {
+  id: string;
+  filename: string;
+  payload: ExportPayload;
+}
+
+export interface InterruptedExport {
+  id: string;
+  filename: string;
+  percent: number | null;
+  payload: ExportPayload;
+}
+
+export interface ResourceWarning {
+  status: "warning";
+  title: string;
+  detail: string;
+}
+
+/** `null` values mean that the model of this profile has not been downloaded yet. */
+export interface ExportEstimate {
+  preset: string;
+  fps: number | null;
+  seconds: number | null;
+}
+
 export interface DiagnosticsPayload {
   preset: string;
   config: Record<string, unknown>;

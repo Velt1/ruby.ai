@@ -36,9 +36,13 @@ from ruby_ai.ffmpeg import (
     simulate_social_compression,
 )
 from ruby_ai.models import Restorer, get_model_spec_scale
+from ruby_ai.resume import ExportCheckpoint, checkpoint_progress
 
 ProgressCallback = Callable[[int, int | None], None]
 StatusCallback = Callable[[str, str, str | None], None]
+
+# Frames restored again after a resume, so that temporal smoothing continues without a visible jump.
+_RESUME_WARMUP_FRAMES = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +329,31 @@ def _run_async_loop(
     return frames_processed
 
 
+def _skip_finished_frames(
+    decode_stdout: BinaryIO,
+    frames_done: int,
+    *,
+    frame_bytes: int,
+    decode_w: int,
+    decode_h: int,
+    restorer: Restorer | None,
+    config: EnhanceConfig,
+) -> None:
+    """Advance the decoder past frames that an earlier run has already exported.
+
+    Decoding from the start is slower than seeking but hits the exact frame for every source.
+    """
+    for index in range(frames_done):
+        buf = _read_exact_into(decode_stdout, frame_bytes)
+        if buf is None:
+            return
+        if restorer is not None and index >= frames_done - _RESUME_WARMUP_FRAMES:
+            frame = _buffer_to_frame(
+                buf, width=decode_w, height=decode_h, bit_depth=config.pipe_bit_depth
+            )
+            _flush_batch([frame], restorer, config)
+
+
 def _software_fallback_for(codec: str) -> str | None:
     if codec == "h264_nvenc" or codec == "h264_videotoolbox":
         return "libx264"
@@ -343,6 +372,7 @@ def enhance_video(
     show_progress: bool = True,
     on_progress: ProgressCallback | None = None,
     on_status: StatusCallback | None = None,
+    checkpoint: ExportCheckpoint | None = None,
 ) -> EnhanceResult:
     """Run temporal pre-denoise, supersampling/upscaling, neural restoration, and encoding."""
     if on_status is not None:
@@ -409,9 +439,24 @@ def enhance_video(
     bytes_per_channel = 2 if config.pipe_bit_depth == 16 else 1
     frame_bytes = decode_w * decode_h * 3 * bytes_per_channel
 
+    resumed_frames = checkpoint.restore() if checkpoint is not None else 0
+    if checkpoint is not None:
+        on_progress = checkpoint_progress(checkpoint, on_progress)
+
     def _execute_pipes(active_codec: str, active_hwaccel: str | None) -> int:
         if restorer is not None:
             restorer.reset_temporal()
+        first_segment: int | None = None
+        encode_path = output_path
+        if checkpoint is not None:
+            checkpoint.begin(
+                codec=active_codec,
+                hwaccel=active_hwaccel,
+                total_frames=total_frames,
+                frames_done=resumed_frames,
+            )
+            first_segment = len(checkpoint.segments())
+            encode_path = checkpoint.directory / "seg_%06d.mov"
 
         decode_proc = open_decode_pipe(
             info,
@@ -424,7 +469,7 @@ def enhance_video(
         )
         encode_proc = open_encode_pipe(
             info,
-            output_path,
+            encode_path,
             config,
             target_w,
             target_h,
@@ -433,7 +478,12 @@ def enhance_video(
             start_sec=start_sec,
             duration_sec=duration_sec,
             resolved_codec=active_codec,
+            first_segment=first_segment,
         )
+
+        def report(done: int, total: int | None) -> None:
+            if on_progress is not None:
+                on_progress(done + resumed_frames, total)
 
         progress = Progress(
             SpinnerColumn(),
@@ -448,6 +498,17 @@ def enhance_video(
         try:
             assert decode_proc.proc.stdout is not None
             assert encode_proc.proc.stdin is not None
+            _skip_finished_frames(
+                decode_proc.proc.stdout,
+                resumed_frames,
+                frame_bytes=frame_bytes,
+                decode_w=decode_w,
+                decode_h=decode_h,
+                restorer=restorer,
+                config=config,
+            )
+            if resumed_frames:
+                report(0, total_frames)
             with progress:
                 task_id = progress.add_task(
                     f"Processing {target_w}x{target_h} [{device_label} | {active_codec}]",
@@ -465,9 +526,16 @@ def enhance_video(
                     total_frames,
                     progress,
                     task_id,
-                    on_progress,
+                    report,
                 )
 
+            if count == 0 and checkpoint is not None and resumed_frames:
+                # Only the joining was missing; an encoder without any frame would fail.
+                encode_proc.terminate()
+                for leftover in checkpoint.segments()[first_segment:]:
+                    leftover.unlink(missing_ok=True)
+                decode_proc.wait_and_check("FFmpeg decode")
+                return 0
             encode_proc.close_stdin()
             decode_proc.wait_and_check("FFmpeg decode")
             encode_proc.wait_and_check("FFmpeg encode")
@@ -490,12 +558,24 @@ def enhance_video(
     started = time.perf_counter()
     active_codec = resolved_codec
     active_hwaccel = resolved_hwaccel
+    if checkpoint is not None and resumed_frames:
+        # Segments can only be joined when all of them come from the same encoder.
+        active_codec = checkpoint.state["codec"] or resolved_codec
+        active_hwaccel = checkpoint.state["hwaccel"]
+        if on_status is not None:
+            on_status(
+                "resume",
+                f"Setze Export fort: {resumed_frames} Bilder sind schon fertig…",
+                "Das Video wird bis zu dieser Stelle vorgespult.",
+            )
 
     for attempt in range(3):
         try:
             frames_processed = _execute_pipes(active_codec, active_hwaccel)
             break
         except Exception as exc:
+            if resumed_frames:
+                raise  # Switching codec or decoder would throw the finished part away.
             msg = str(exc)
             # Retry on CPU decode if auto CUDA decode fails on 10-bit/4:2:2/ProRes sources.
             if (
@@ -505,6 +585,8 @@ def enhance_video(
                 and "FFmpeg decode" in msg
             ):
                 active_hwaccel = None
+                if checkpoint is not None:
+                    checkpoint.clear()
                 if on_status is not None:
                     on_status(
                         "fallback",
@@ -524,6 +606,8 @@ def enhance_video(
                 and ("FFmpeg encode" in msg or "encode pipe" in msg.lower())
             ):
                 active_codec = sw_fallback
+                if checkpoint is not None:
+                    checkpoint.clear()
                 if on_status is not None:
                     on_status(
                         "fallback",
@@ -533,14 +617,18 @@ def enhance_video(
                 continue
             raise
 
-    if frames_processed == 0:
+    if frames_processed == 0 and resumed_frames == 0:
         raise RuntimeError(f"No frames were decoded from '{input_path}'")
 
     elapsed = max(1e-6, time.perf_counter() - started)
+    if checkpoint is not None:
+        if on_status is not None:
+            on_status("join", "Füge Video und Ton zusammen…", None)
+        checkpoint.finish(frames_processed + resumed_frames)
     return EnhanceResult(
         input_path=input_path,
         output_path=output_path,
-        frames_processed=frames_processed,
+        frames_processed=frames_processed + resumed_frames,
         elapsed_sec=elapsed,
         fps=frames_processed / elapsed,
         device_label=device_label,

@@ -817,6 +817,40 @@ def open_decode_pipe(
     return ManagedProcess(args, stdin_pipe=False, stdout_pipe=True)
 
 
+def audio_encode_args(
+    info: VideoInfo,
+    config: EnhanceConfig,
+    *,
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
+) -> list[str]:
+    """Add the source's audio as second input and map it next to the video of the first one."""
+    if not info.has_audio:
+        return ["-map", "0:v:0", "-an"]
+    args: list[str] = []
+    if start_sec is not None:
+        args.extend(["-ss", f"{start_sec:.3f}"])
+    if duration_sec is not None:
+        args.extend(["-t", f"{duration_sec:.3f}"])
+    args.extend(["-i", str(info.path), "-map", "0:v:0", "-map", "1:a?"])
+    args.extend(["-c:a", "aac", "-b:a", "192k", "-ar", str(config.audio_sample_rate)])
+    return args
+
+
+def count_video_packets(path: Path) -> int:
+    """Return the number of video frames in a finished file, or 0 if it is unreadable."""
+    proc = subprocess.run(
+        [require_binary("ffprobe"), "-v", "error", "-select_streams", "v:0", "-count_packets"]
+        + ["-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+        capture_output=True,
+        text=True,
+        creationflags=subprocess_creation_flags(),
+        check=False,
+    )
+    count = proc.stdout.strip().strip(",")
+    return int(count) if proc.returncode == 0 and count.isdigit() else 0
+
+
 def build_encode_command(
     info: VideoInfo,
     output_path: Path,
@@ -830,8 +864,13 @@ def build_encode_command(
     duration_sec: float | None = None,
     resolved_codec: str | None = None,
     ffmpeg_bin: str | None = None,
+    first_segment: int | None = None,
 ) -> list[str]:
-    """Construct the FFmpeg command arguments used for video encoding."""
+    """Construct the FFmpeg command arguments used for video encoding.
+
+    With `first_segment`, `output_path` is a numbered pattern: every GOP becomes its own silent,
+    immediately finished file, so that an interrupted export can be continued.
+    """
     binary = ffmpeg_bin or require_binary("ffmpeg")
     in_w = input_w or target_w
     in_h = input_h or target_h
@@ -864,27 +903,12 @@ def build_encode_command(
         "pipe:0",
     ]
 
-    if info.has_audio:
-        if start_sec is not None:
-            args.extend(["-ss", f"{start_sec:.3f}"])
-        if duration_sec is not None:
-            args.extend(["-t", f"{duration_sec:.3f}"])
-        args.extend(["-i", str(info.path)])
+    if first_segment is None:
         args.extend(
-            [
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a?",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                str(config.audio_sample_rate),
-                "-shortest",
-            ]
+            audio_encode_args(info, config, start_sec=start_sec, duration_sec=duration_sec)
         )
+        if info.has_audio:
+            args.append("-shortest")
     else:
         args.extend(["-map", "0:v:0", "-an"])
 
@@ -912,7 +936,13 @@ def build_encode_command(
             "tv",
         ]
     )
-    if output_path.suffix.lower() in {".mp4", ".mov", ".m4v"}:
+    if first_segment is not None:
+        if codec == "libx265":  # Open GOPs would spread frames across two segments.
+            args.extend(["-x265-params", "open-gop=0"])
+        args.extend(["-f", "segment", "-segment_format", "mov", "-reset_timestamps", "1"])
+        args.extend(["-segment_time", f"{max(1.0, config.gop_seconds) * 0.9:.3f}"])
+        args.extend(["-segment_start_number", str(first_segment)])
+    elif output_path.suffix.lower() in {".mp4", ".mov", ".m4v"}:
         args.extend(["-movflags", "+faststart"])
     args.append(str(output_path))
     return args
@@ -930,6 +960,7 @@ def open_encode_pipe(
     start_sec: float | None = None,
     duration_sec: float | None = None,
     resolved_codec: str | None = None,
+    first_segment: int | None = None,
 ) -> ManagedProcess:
     """Open an FFmpeg process reading rgb24/rgb48le frames from stdin and encoding video."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -944,6 +975,7 @@ def open_encode_pipe(
         start_sec=start_sec,
         duration_sec=duration_sec,
         resolved_codec=resolved_codec,
+        first_segment=first_segment,
     )
     return ManagedProcess(args, stdin_pipe=True, stdout_pipe=False)
 
