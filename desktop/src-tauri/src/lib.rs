@@ -1,3 +1,4 @@
+mod cloud;
 mod engine;
 mod jobs;
 mod runtime;
@@ -140,9 +141,15 @@ fn start_job(
     mode: String,
     payload: Value,
 ) -> Result<StartJobResponse, String> {
-    if mode != "enhance" && mode != "benchmark" && mode != "preview" {
+    if !matches!(mode.as_str(), "enhance" | "benchmark" | "preview" | "transition") {
         return Err(format!("Unsupported job mode '{mode}'"));
     }
+    // Only the transition worker ever receives the cloud key.
+    let fal_key = if mode == "transition" {
+        Some(cloud::load_key()?.ok_or("Es ist noch kein fal.ai-Schlüssel hinterlegt.")?)
+    } else {
+        None
+    };
 
     let engine = state
         .engine
@@ -157,7 +164,11 @@ fn start_job(
     };
     job_payload.insert("job_id".to_string(), Value::String(job_id.clone()));
 
-    let mut child = engine.spawn_streaming_command(&mode, &Value::Object(job_payload))?;
+    let mut child = engine.spawn_streaming_command(
+        &mode,
+        &Value::Object(job_payload),
+        fal_key.as_deref().map(|key| ("FAL_KEY", key)),
+    )?;
 
     let pid = child.id();
     let cancelled = state.jobs.register(&job_id, pid);
@@ -188,6 +199,13 @@ fn start_job(
             }
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                 let ev_type = val.get("type").and_then(Value::as_str);
+                if ev_type == Some("cloud_request") {
+                    let url = val.get("cancel_url").and_then(Value::as_str).unwrap_or("");
+                    if let Some(app_state) = app_handle.try_state::<AppState>() {
+                        app_state.jobs.set_cloud_cancel_url(&job_id_thread, url);
+                    }
+                    continue;
+                }
                 if matches!(ev_type, Some("completed") | Some("error") | Some("cancelled")) {
                     saw_terminal_event = true;
                 }
@@ -246,7 +264,11 @@ fn start_job(
 
 #[tauri::command]
 fn cancel_job(app: AppHandle, state: State<'_, AppState>, job_id: String) -> bool {
+    let cloud_urls = state.jobs.cloud_cancel_urls(Some(&job_id));
     let found = state.jobs.cancel(&job_id);
+    for url in cloud_urls {
+        tauri::async_runtime::spawn(cloud::cancel_request(url));
+    }
     if found {
         let _ = app.emit(
             "ruby://job-event",
@@ -257,6 +279,21 @@ fn cancel_job(app: AppHandle, state: State<'_, AppState>, job_id: String) -> boo
         );
     }
     found
+}
+
+#[tauri::command]
+fn has_cloud_key() -> Result<bool, String> {
+    Ok(cloud::load_key()?.is_some())
+}
+
+#[tauri::command]
+async fn set_cloud_key(key: String) -> Result<(), String> {
+    cloud::verify_and_store_key(&key).await
+}
+
+#[tauri::command]
+fn delete_cloud_key() -> Result<(), String> {
+    cloud::delete_key()
 }
 
 #[tauri::command]
@@ -337,6 +374,9 @@ pub fn run() {
             analyze_video,
             start_job,
             cancel_job,
+            has_cloud_key,
+            set_cloud_key,
+            delete_cloud_key,
             reveal_in_explorer
         ])
         .build(tauri::generate_context!())
@@ -345,7 +385,11 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                let cloud_urls = state.jobs.cloud_cancel_urls(None);
                 state.jobs.cancel_all();
+                for url in cloud_urls {
+                    tauri::async_runtime::block_on(cloud::cancel_request(url));
+                }
             }
         }
     });

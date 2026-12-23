@@ -1,4 +1,6 @@
-export type JobMode = "enhance" | "benchmark" | "preview";
+export type AppView = "studio" | "transitions" | "system";
+
+export type JobMode = "enhance" | "benchmark" | "preview" | "transition";
 
 export interface DeviceInfoPayload {
   backend: string;
@@ -79,6 +81,49 @@ export interface SystemCheck {
   action_url?: string | null;
 }
 
+export interface TransitionModel {
+  key: string;
+  label: string;
+  note: string;
+  durations: number[];
+  usd_per_sec: number;
+}
+
+export interface TransitionCatalogue {
+  models: TransitionModel[];
+  styles: { key: string; label: string }[];
+  formats: string[];
+  prices_checked_on: string;
+  month_usd: number;
+}
+
+export interface TransitionPayload {
+  clip_a: string;
+  clip_b: string;
+  model: string;
+  style: string;
+  prompt: string;
+  duration: number;
+  cut_a: number;
+  cut_b: number;
+  format: string;
+  upscale: boolean;
+  monthly_limit_usd: number;
+}
+
+export interface TransitionJobResult {
+  output_path: string;
+  transition_path: string;
+  model_key: string;
+  width: number;
+  height: number;
+  duration: number;
+  upscaled: boolean;
+  cost_usd: number;
+  month_usd: number;
+  elapsed_sec: number;
+}
+
 export interface EngineInfo {
   version: string;
   platform: string;
@@ -102,6 +147,7 @@ export interface EngineInfo {
   profiles: ProfileSpec[];
   export_targets: ExportTargetSpec[];
   models: ModelSpec[];
+  transitions?: TransitionCatalogue;
   options: EngineOptions;
 }
 
@@ -267,7 +313,7 @@ export type JobEvent =
       type: "completed";
       job_id: string;
       mode: JobMode;
-      result: EnhanceJobResult | BenchmarkJobResult;
+      result: EnhanceJobResult | BenchmarkJobResult | TransitionJobResult;
     }
   | {
       type: "error";
@@ -302,6 +348,7 @@ export interface JobRecord {
   error_message?: string;
   enhance_result?: EnhanceJobResult;
   benchmark_result?: BenchmarkJobResult;
+  transition_result?: TransitionJobResult;
 }
 
 export interface RuntimeStatus {

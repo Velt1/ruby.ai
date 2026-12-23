@@ -7,6 +7,7 @@ import type {
   JobMode,
   RuntimeProgressEvent,
   RuntimeStatus,
+  TransitionPayload,
   VideoAnalysis,
   VideoProbe,
 } from "./types";
@@ -30,7 +31,13 @@ export interface EngineClient {
   getEngineInfo(): Promise<EngineInfo>;
   probeVideo(path: string, maxShortEdge?: number, model?: string): Promise<VideoProbe>;
   analyzeVideo(path: string): Promise<VideoAnalysis>;
-  startJob(mode: JobMode, payload: StartJobPayload): Promise<{ job_id: string }>;
+  startJob(
+    mode: JobMode,
+    payload: StartJobPayload | TransitionPayload
+  ): Promise<{ job_id: string }>;
+  hasCloudKey(): Promise<boolean>;
+  setCloudKey(key: string): Promise<void>;
+  deleteCloudKey(): Promise<void>;
   cancelJob(jobId: string): Promise<boolean>;
   subscribeJobEvents(handler: (event: JobEvent) => void): Promise<UnlistenFn>;
   pickVideoFile(): Promise<string | null>;
@@ -77,7 +84,22 @@ export class TauriEngineClient implements EngineClient {
     return invoke<VideoAnalysis>("analyze_video", { path });
   }
 
-  async startJob(mode: JobMode, payload: StartJobPayload): Promise<{ job_id: string }> {
+  async hasCloudKey(): Promise<boolean> {
+    return invoke<boolean>("has_cloud_key");
+  }
+
+  async setCloudKey(key: string): Promise<void> {
+    await invoke("set_cloud_key", { key });
+  }
+
+  async deleteCloudKey(): Promise<void> {
+    await invoke("delete_cloud_key");
+  }
+
+  async startJob(
+    mode: JobMode,
+    payload: StartJobPayload | TransitionPayload
+  ): Promise<{ job_id: string }> {
     return invoke<{ job_id: string }>("start_job", {
       mode,
       payload,

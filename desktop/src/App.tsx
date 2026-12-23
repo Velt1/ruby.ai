@@ -9,6 +9,7 @@ import { PreviewStage } from "@/components/PreviewStage";
 import { RuntimeSetupOverlay } from "@/components/RuntimeSetupOverlay";
 import { SettingsPanel } from "@/components/SettingsPanel";
 import { SystemCheckList } from "@/components/SystemCheckList";
+import { TransitionView } from "@/components/TransitionView";
 import { UpdateNotification } from "@/components/UpdateNotification";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -16,6 +17,7 @@ import { engineClient } from "@/lib/engine-client";
 import { explainEngineError } from "@/lib/explain-error";
 import { useAppUpdater } from "@/lib/use-updater";
 import type {
+  AppView,
   BenchmarkJobResult,
   EngineInfo,
   EnhanceJobResult,
@@ -25,6 +27,8 @@ import type {
   PipelineSettings,
   RuntimeProgressEvent,
   RuntimeStatus,
+  TransitionJobResult,
+  TransitionPayload,
   VideoAnalysis,
   VideoProbe,
 } from "@/lib/types";
@@ -110,6 +114,19 @@ function applyJobEvent(job: JobRecord, ev: JobEvent): JobRecord {
         enhance_result: res,
       };
     }
+    if (ev.mode === "transition") {
+      const res = ev.result as TransitionJobResult;
+      return {
+        ...job,
+        status: "completed",
+        percent: 100,
+        elapsed_sec: res.elapsed_sec,
+        eta_sec: 0,
+        status_message: undefined,
+        status_detail: null,
+        transition_result: res,
+      };
+    }
     const res = ev.result as BenchmarkJobResult;
     return {
       ...job,
@@ -158,7 +175,7 @@ export function App() {
   const [loadingInfo, setLoadingInfo] = useState(true);
   const [infoError, setInfoError] = useState<string | null>(null);
 
-  const [activeView, setActiveView] = useState<"studio" | "system">("studio");
+  const [activeView, setActiveView] = useState<AppView>("studio");
   const [settings, setSettings] = useState<PipelineSettings>(DEFAULT_SETTINGS);
 
   const [probe, setProbe] = useState<VideoProbe | null>(null);
@@ -302,13 +319,17 @@ export function App() {
     [settings.max_short_edge, settings.model]
   );
 
+  const activeViewRef = useRef(activeView);
+  activeViewRef.current = activeView;
+
   // Subscribe to native Tauri drag-and-drop
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let mounted = true;
     void getCurrentWebview()
       .onDragDropEvent((event) => {
-        if (!mounted) return;
+        // The transitions view handles its own drops.
+        if (!mounted || activeViewRef.current === "transitions") return;
         const payload = event.payload;
         if (payload.type === "enter" || payload.type === "over") {
           setIsDragging(true);
@@ -588,6 +609,33 @@ export function App() {
     }
   };
 
+  const launchTransition = async (payload: TransitionPayload, label: string) => {
+    if (runningJob) return;
+    const { job_id } = await engineClient.startJob("transition", payload);
+    let record: JobRecord = {
+      job_id,
+      mode: "transition",
+      input_path: payload.clip_a,
+      filename: label,
+      preset: payload.style,
+      model: payload.model,
+      status: "running",
+      frames_done: 0,
+      total_frames: null,
+      percent: 0,
+      fps: 0,
+      elapsed_sec: 0,
+      eta_sec: null,
+      started_at_ms: Date.now(),
+      status_message: "Bereite Übergang vor…",
+    };
+    for (const ev of pendingEventsRef.current.get(job_id) ?? []) {
+      record = applyJobEvent(record, ev);
+    }
+    pendingEventsRef.current.delete(job_id);
+    setJobs((prev) => [record, ...prev]);
+  };
+
   const handleCancelJob = async (jobId: string) => {
     await engineClient.cancelJob(jobId);
   };
@@ -657,7 +705,19 @@ export function App() {
               </div>
             )}
 
-            {activeView === "system" ? (
+            {/* Stays mounted so clips and results survive switching tabs. */}
+            <TransitionView
+              active={activeView === "transitions"}
+              catalogue={engineInfo?.transitions ?? null}
+              jobs={jobs.filter((j) => j.mode === "transition")}
+              busy={Boolean(runningJob)}
+              onStart={launchTransition}
+              onCancelJob={(id) => void handleCancelJob(id)}
+              onRevealPath={(p) => void handleRevealPath(p)}
+              onOpenInStudio={(p) => void handleLoadVideo(p)}
+            />
+
+            {activeView === "transitions" ? null : activeView === "system" ? (
               <ModelsDoctorView
                 appVersion={appVersion}
                 engineInfo={engineInfo}
@@ -692,7 +752,7 @@ export function App() {
                     />
                   </main>
                   <JobQueueBar
-                    jobs={jobs}
+                    jobs={jobs.filter((j) => j.mode !== "transition")}
                     activeJobId={activeJobId}
                     onSelectJob={setActiveJobId}
                     onRevealPath={(p) => void handleRevealPath(p)}

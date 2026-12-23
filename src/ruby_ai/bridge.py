@@ -123,7 +123,10 @@ def _extract_single_frame(
             ]
         )
     elif max_height is not None:
-        args.extend(["-vf", f"scale=-2:'min(ih,{max_height})':flags=lanczos"])
+        square = (
+            "" if info.has_square_pixels else f"scale={info.display_width}:{info.display_height},"
+        )
+        args.extend(["-vf", f"{square}scale=-2:'min(ih,{max_height})':flags=lanczos"])
     args.extend(["-frames:v", "1", str(output_png)])
 
     proc = subprocess.run(
@@ -180,6 +183,7 @@ def _handle_info(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     )
     from ruby_ai.diagnostics import check_ffmpeg, check_nvenc, diagnose_gpu
     from ruby_ai.models import MODEL_REGISTRY
+    from ruby_ai.transitions import catalogue_payload
 
     device_payload: dict[str, Any]
     free_memory_gb: float | None = None
@@ -275,6 +279,7 @@ def _handle_info(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
             "profiles": PROFILE_METADATA,
             "export_targets": export_targets_payload,
             "models": models_payload,
+            "transitions": catalogue_payload(),
             "options": {
                 "codecs": sorted(ALLOWED_CODECS),
                 "x264_presets": sorted(ALLOWED_X264_PRESETS),
@@ -731,6 +736,58 @@ def _handle_preview(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     )
 
 
+def _handle_transition(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    from ruby_ai.transitions import create_transition
+
+    job_id = str(payload.get("job_id") or "transition")
+    # Removed from the environment so that child processes never see the key.
+    api_key = os.environ.pop("FAL_KEY", "")
+    clip_a = Path(str(payload["clip_a"]))
+    clip_b = Path(str(payload["clip_b"]))
+    emitter.emit(
+        "started",
+        job_id=job_id,
+        mode="transition",
+        input_path=str(clip_a),
+        preset=str(payload["style"]),
+        model=str(payload["model"]),
+    )
+    started = time.perf_counter()
+    result = create_transition(
+        api_key=api_key,
+        clip_a=clip_a,
+        clip_b=clip_b,
+        model_key=str(payload["model"]),
+        style=str(payload["style"]),
+        extra_prompt=str(payload.get("prompt") or ""),
+        duration=int(payload["duration"]),
+        cut_a=float(payload["cut_a"]) if payload.get("cut_a") is not None else None,
+        cut_b=float(payload.get("cut_b") or 0.0),
+        canvas_format=str(payload.get("format") or "auto"),
+        upscale=bool(payload.get("upscale", True)),
+        monthly_limit_usd=float(payload["monthly_limit_usd"]),
+        on_status=_make_status_callback(emitter, job_id=job_id),
+        on_queued=lambda url: emitter.emit("cloud_request", job_id=job_id, cancel_url=url),
+    )
+    emitter.emit(
+        "completed",
+        job_id=job_id,
+        mode="transition",
+        result={
+            "output_path": str(result.output_path),
+            "transition_path": str(result.transition_path),
+            "model_key": result.model_key,
+            "width": result.width,
+            "height": result.height,
+            "duration": round(result.duration, 2),
+            "upscaled": result.upscaled,
+            "cost_usd": result.cost_usd,
+            "month_usd": result.month_usd,
+            "elapsed_sec": round(time.perf_counter() - started, 1),
+        },
+    )
+
+
 BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "info": _handle_info,
     "probe": _handle_probe,
@@ -738,6 +795,7 @@ BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "enhance": _handle_enhance,
     "benchmark": _handle_benchmark,
     "preview": _handle_preview,
+    "transition": _handle_transition,
 }
 
 

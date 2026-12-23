@@ -159,8 +159,12 @@ impl EngineLocator {
         &self,
         subcommand: &str,
         payload: &Value,
+        secret_env: Option<(&str, &str)>,
     ) -> Result<Child, String> {
         let mut cmd = self.build_command(subcommand);
+        if let Some((name, value)) = secret_env {
+            cmd.env(name, value);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

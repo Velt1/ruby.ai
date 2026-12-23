@@ -1,16 +1,16 @@
-import { Activity, ArrowUpCircle, Cpu, Gem, Loader2, RefreshCw } from "lucide-react";
+import { Activity, ArrowUpCircle, Cpu, Gem, Loader2, RefreshCw, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { EngineInfo, UpdateState } from "@/lib/types";
+import type { AppView, EngineInfo, UpdateState } from "@/lib/types";
 
 interface HeaderBarProps {
   appVersion: string | null;
   engineInfo: EngineInfo | null;
   loadingInfo: boolean;
   updateState: UpdateState;
-  activeView: "studio" | "system";
-  onActiveViewChange: (view: "studio" | "system") => void;
+  activeView: AppView;
+  onActiveViewChange: (view: AppView) => void;
   onRefreshInfo: () => void;
   onOpenUpdate: () => void;
 }
@@ -50,11 +50,15 @@ export function HeaderBar({
 
       <Tabs
         value={activeView}
-        onValueChange={(val) => onActiveViewChange(val as "studio" | "system")}
+        onValueChange={(val) => onActiveViewChange(val as AppView)}
       >
         <TabsList className="h-8">
           <TabsTrigger value="studio" className="text-xs px-4">
             Studio
+          </TabsTrigger>
+          <TabsTrigger value="transitions" className="text-xs px-4 gap-1.5">
+            <Sparkles className="h-3.5 w-3.5" />
+            KI-Übergänge
           </TabsTrigger>
           <TabsTrigger value="system" className="text-xs px-4 gap-1.5">
             <Activity className="h-3.5 w-3.5" />
