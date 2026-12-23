@@ -68,6 +68,17 @@ export interface EngineOptions {
   pipe_bit_depths?: number[];
 }
 
+export interface SystemCheck {
+  id: string;
+  code: string;
+  status: "ok" | "info" | "warning" | "error";
+  title: string;
+  detail: string;
+  action?: "open_url" | "repair" | null;
+  action_label?: string | null;
+  action_url?: string | null;
+}
+
 export interface EngineInfo {
   version: string;
   platform: string;
@@ -79,7 +90,7 @@ export interface EngineInfo {
   mps_available: boolean;
   nvidia_gpu_hardware?: string | null;
   nvidia_driver_version?: string | null;
-  cuda_warning?: string | null;
+  checks?: SystemCheck[];
   ffmpeg_available: boolean;
   ffprobe_available: boolean;
   ffmpeg_path: string | null;

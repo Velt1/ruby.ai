@@ -6,6 +6,7 @@ import platform
 import shutil
 import subprocess
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -36,12 +37,34 @@ def _mps_is_available() -> bool:
     return bool(mps_backend is not None and mps_backend.is_available())
 
 
+@lru_cache(maxsize=1)
+def cuda_compute_error() -> str | None:
+    """Run a tiny real GPU workload; return the error text if the GPU cannot compute.
+
+    `torch.cuda.is_available()` is also True for GPUs whose architecture is missing from the
+    installed PyTorch build, which would otherwise only fail in the middle of a video.
+    """
+    try:
+        x = torch.ones((1, 3, 16, 16), device="cuda", dtype=torch.float16)
+        weight = torch.ones((3, 3, 3, 3), device="cuda", dtype=torch.float16)
+        torch.nn.functional.conv2d(x, weight, padding=1).sum().item()
+    except torch.cuda.OutOfMemoryError:
+        # Another program occupies the VRAM right now; the GPU itself works.
+        return None
+    except Exception as exc:
+        text = str(exc).strip()
+        return text.splitlines()[0] if text else type(exc).__name__
+    return None
+
+
 def select_device(requested: str = "auto") -> DeviceInfo:
     """Select the best available PyTorch compute backend or validate an explicit choice."""
     if requested not in {"auto", "cuda", "mps", "cpu"}:
         raise ValueError(f"Unsupported device '{requested}' (expected auto, cuda, mps, cpu)")
 
-    if requested == "cuda" or (requested == "auto" and torch.cuda.is_available()):
+    if requested == "cuda" or (
+        requested == "auto" and torch.cuda.is_available() and cuda_compute_error() is None
+    ):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA device requested, but torch.cuda.is_available() is False")
         idx = torch.cuda.current_device()
@@ -92,7 +115,7 @@ def detect_nvidia_gpu_hardware() -> dict[str, Any] | None:
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
-        "timeout": 3,
+        "timeout": 10,
         "check": False,
     }
     if platform.system() == "Windows":

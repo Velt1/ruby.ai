@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { AlertCircle, AlertTriangle } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import { HeaderBar } from "@/components/HeaderBar";
+import { EngineErrorHint } from "@/components/EngineErrorHint";
 import { JobQueueBar } from "@/components/JobQueueBar";
 import { ModelsDoctorView } from "@/components/ModelsDoctorView";
 import { PreviewStage } from "@/components/PreviewStage";
 import { RuntimeSetupOverlay } from "@/components/RuntimeSetupOverlay";
 import { SettingsPanel } from "@/components/SettingsPanel";
+import { SystemCheckList } from "@/components/SystemCheckList";
 import { UpdateNotification } from "@/components/UpdateNotification";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { engineClient } from "@/lib/engine-client";
+import { explainEngineError } from "@/lib/explain-error";
 import { useAppUpdater } from "@/lib/use-updater";
 import type {
   BenchmarkJobResult,
@@ -204,6 +207,27 @@ export function App() {
     },
     [loadEngineInfo]
   );
+
+  // Re-check the whole system, e.g. after the user installed a missing driver.
+  const recheckSystem = useCallback(async () => {
+    try {
+      const status = await engineClient.getRuntimeStatus();
+      if (!status.ready) {
+        setRuntimeStatus(status);
+        await runRuntimeBootstrap(false);
+        return;
+      }
+      setRuntimeStatus(status);
+    } catch {
+      // Fall through: engine info alone still yields a useful diagnosis.
+    }
+    await loadEngineInfo();
+  }, [loadEngineInfo, runRuntimeBootstrap]);
+
+  const repairRuntime = useCallback(() => {
+    setRuntimeStatus((prev) => (prev ? { ...prev, ready: false } : prev));
+    void runRuntimeBootstrap(true);
+  }, [runRuntimeBootstrap]);
 
   // Initialize runtime check & bootstrap if needed
   useEffect(() => {
@@ -572,6 +596,12 @@ export function App() {
     await engineClient.revealInExplorer(targetPath);
   };
 
+  const problemChecks = (engineInfo?.checks ?? [])
+    .filter((c) => c.status === "error" || c.status === "warning")
+    .slice(0, 1);
+  // Never touch the runtime while a job is using it.
+  const refreshSystem = () => void (runningJob ? loadEngineInfo() : recheckSystem());
+
   const needsSetupOverlay = runtimeStatus !== null && !runtimeStatus.ready;
 
   return (
@@ -588,7 +618,7 @@ export function App() {
           updateState={updateState}
           activeView={activeView}
           onActiveViewChange={setActiveView}
-          onRefreshInfo={() => void loadEngineInfo()}
+          onRefreshInfo={refreshSystem}
           onOpenUpdate={reopenNotification}
         />
 
@@ -607,21 +637,23 @@ export function App() {
               <div className="px-4 pt-3">
                 <Alert variant="destructive">
                   <AlertCircle className="h-4 w-4" />
-                  <AlertTitle>Python-Engine nicht erreichbar</AlertTitle>
-                  <AlertDescription>{infoError}</AlertDescription>
+                  <AlertTitle>
+                    {explainEngineError(infoError)?.title ?? "Python-Engine nicht erreichbar"}
+                  </AlertTitle>
+                  <AlertDescription>
+                    <EngineErrorHint error={infoError} />
+                  </AlertDescription>
                 </Alert>
               </div>
             )}
 
-            {engineInfo?.cuda_warning && (
+            {activeView === "studio" && problemChecks.length > 0 && (
               <div className="px-4 pt-3">
-                <Alert variant="warning">
-                  <AlertTriangle className="h-4 w-4" />
-                  <AlertTitle>NVIDIA GPU-Beschleunigung inaktiv</AlertTitle>
-                  <AlertDescription className="text-xs">
-                    {engineInfo.cuda_warning}
-                  </AlertDescription>
-                </Alert>
+                <SystemCheckList
+                  checks={problemChecks}
+                  onRepair={runtimeStatus?.mode === "managed" ? repairRuntime : undefined}
+                  disabled={Boolean(runningJob)}
+                />
               </div>
             )}
 
@@ -633,15 +665,12 @@ export function App() {
                 runtimeStatus={runtimeStatus}
                 updateState={updateState}
                 isJobRunning={Boolean(runningJob)}
-                onRefreshInfo={() => void loadEngineInfo()}
+                onRefreshInfo={refreshSystem}
                 onCheckUpdates={() => void checkForUpdates(false)}
                 onInstallUpdate={() => {
                   if (!runningJob) void installUpdate();
                 }}
-                onRepairRuntime={() => {
-                  setRuntimeStatus((prev) => (prev ? { ...prev, ready: false } : prev));
-                  void runRuntimeBootstrap(true);
-                }}
+                onRepairRuntime={repairRuntime}
               />
             ) : (
               <div className="flex min-h-0 flex-1 overflow-hidden">

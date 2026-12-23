@@ -20,6 +20,7 @@ from ruby_ai.device import (
     query_cuda_memory_info,
     select_device,
 )
+from ruby_ai.diagnostics import diagnose_gpu
 from ruby_ai.ffmpeg import (
     available_video_encoders,
     probe_encoder_usable,
@@ -602,9 +603,10 @@ def doctor() -> None:
     nv_hw = detect_nvidia_gpu_hardware()
     if nv_hw is not None:
         hw_label = f"{nv_hw['name']} (Driver {nv_hw['driver_version']})"
-        if not cuda_avail:
-            hw_label = f"[yellow]{hw_label} — CUDA inactive, update NVIDIA driver![/yellow]"
         table.add_row("NVIDIA Hardware", hw_label)
+    gpu_check = diagnose_gpu(nv_hw)
+    color = "green" if gpu_check.status == "ok" else "yellow"
+    table.add_row("GPU Check", f"[{color}]{gpu_check.title}[/{color}]\n{gpu_check.detail}")
 
     mps_backend = getattr(torch.backends, "mps", None)
     table.add_row("Apple MPS Available", str(bool(mps_backend and mps_backend.is_available())))

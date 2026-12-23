@@ -300,7 +300,8 @@ impl RuntimeManager {
                 let matches = state
                     .as_ref()
                     .map(|s| s.deps_hash == m.deps_hash && s.accelerator == accelerator)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    && !gpu_package_missing(&self.venv_dir(), &accelerator);
                 (Some(m.deps_hash.clone()), matches, None)
             }
             Err(err) => (None, false, Some(err.clone())),
@@ -570,8 +571,10 @@ impl RuntimeManager {
         }
 
         // Step 4/5: PyTorch / Torchvision
+        let torch_wrong_build = gpu_package_missing(&venv_dir, &accelerator);
         let torch_needs_install = force_reinstall
             || !venv_existed
+            || torch_wrong_build
             || prev_state
                 .as_ref()
                 .map(|s| s.accelerator != accelerator || s.deps_hash != manifest.deps_hash)
@@ -598,21 +601,19 @@ impl RuntimeManager {
                 detail: manifest.torch_dependencies.join(", "),
             });
 
-            let mut args = vec![
-                "pip".to_string(),
-                "install".to_string(),
-                "--python".to_string(),
-                venv_py.display().to_string(),
-            ];
-            if let Some(url) = index_url {
-                args.push("--index-url".to_string());
-                args.push(url.to_string());
-                args.push("--extra-index-url".to_string());
-                args.push("https://pypi.org/simple".to_string());
-                args.push("--index-strategy".to_string());
-                args.push("first-index".to_string());
-            }
-            args.extend(manifest.torch_dependencies.clone());
+            // An already installed CPU build satisfies "torch>=x", so switching the accelerator
+            // must replace it explicitly.
+            let replace_existing = torch_wrong_build
+                || prev_state
+                    .as_ref()
+                    .map(|s| s.accelerator != accelerator)
+                    .unwrap_or(true);
+            let args = torch_install_args(
+                &venv_py,
+                index_url,
+                &manifest.torch_dependencies,
+                replace_existing,
+            );
 
             run_uv_command(
                 &uv_exe,
@@ -700,6 +701,12 @@ impl RuntimeManager {
         tauri::async_runtime::spawn_blocking(move || verify_python_runtime(&py_clone, &src_clone))
             .await
             .map_err(|err| format!("Verifizierungs-Task fehlgeschlagen: {err}"))??;
+
+        if gpu_package_missing(&venv_dir, &accelerator) {
+            return Err(
+                "Das GPU-Paket (PyTorch CUDA) wurde nicht korrekt installiert.".to_string(),
+            );
+        }
 
         let next_state = RuntimeStateFile {
             deps_hash: manifest.deps_hash.clone(),
@@ -1066,6 +1073,61 @@ where
     .map_err(|err| format!("Runtime-Setup-Task fehlgeschlagen: {err}"))?
 }
 
+/// Build the `uv pip install` arguments for PyTorch.
+///
+/// uv ranks `--index` above `--default-index`. The PyTorch index has to win, because PyPI only
+/// offers CPU builds of torch for Windows.
+fn torch_install_args(
+    venv_py: &Path,
+    index_url: Option<&str>,
+    dependencies: &[String],
+    replace_existing: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "pip".to_string(),
+        "install".to_string(),
+        "--python".to_string(),
+        venv_py.display().to_string(),
+    ];
+    if let Some(url) = index_url {
+        for arg in [
+            "--default-index",
+            "https://pypi.org/simple",
+            "--index",
+            url,
+            "--index-strategy",
+            "first-index",
+        ] {
+            args.push(arg.to_string());
+        }
+    }
+    if replace_existing {
+        for package in ["torch", "torchvision"] {
+            args.push("--reinstall-package".to_string());
+            args.push(package.to_string());
+        }
+    }
+    args.extend(dependencies.iter().cloned());
+    args
+}
+
+/// True if an NVIDIA GPU is present but the installed Windows PyTorch is a CPU build.
+/// CUDA builds are versioned like `torch-2.14.1+cu126`, PyPI's CPU builds just `torch-2.16.0`.
+fn gpu_package_missing(venv_dir: &Path, accelerator: &str) -> bool {
+    if accelerator != "cuda" || !cfg!(target_os = "windows") {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(venv_dir.join("Lib").join("site-packages")) else {
+        return false;
+    };
+    let builds: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
+        .filter(|name| name.starts_with("torch-") && name.ends_with(".dist-info"))
+        .collect();
+    !builds.is_empty() && !builds.iter().any(|name| name.contains("+cu"))
+}
+
 fn verify_python_runtime(venv_py: &Path, engine_src_dir: &Path) -> Result<(), String> {
     let mut cmd = Command::new(venv_py);
     cmd.args([
@@ -1157,6 +1219,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn torch_index_outranks_pypi_and_replaces_cpu_build() {
+        let deps = vec!["torch>=2.5".to_string()];
+        let args = torch_install_args(Path::new("py"), Some("https://cuda"), &deps, true);
+        let value_of = |flag: &str| {
+            let idx = args.iter().position(|a| a == flag).unwrap();
+            args[idx + 1].clone()
+        };
+        assert_eq!(value_of("--index"), "https://cuda");
+        assert_eq!(value_of("--default-index"), "https://pypi.org/simple");
+        assert_eq!(value_of("--reinstall-package"), "torch");
+        assert_eq!(args.last().unwrap(), "torch>=2.5");
+
+        let plain = torch_install_args(Path::new("py"), None, &deps, false);
+        assert!(!plain.iter().any(|a| a.contains("index") || a.contains("reinstall")));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn detects_cpu_torch_on_nvidia_systems() {
+        let venv = make_temp_dir("torch_build");
+        let site = venv.join("Lib").join("site-packages");
+        assert!(!gpu_package_missing(&venv, "cuda"));
+
+        let cpu = site.join("torch-2.16.0.dist-info");
+        std::fs::create_dir_all(&cpu).unwrap();
+        assert!(gpu_package_missing(&venv, "cuda"));
+        assert!(!gpu_package_missing(&venv, "cpu"));
+
+        std::fs::remove_dir(&cpu).unwrap();
+        std::fs::create_dir_all(site.join("torch-2.14.1+cu126.dist-info")).unwrap();
+        assert!(!gpu_package_missing(&venv, "cuda"));
+        let _ = std::fs::remove_dir_all(venv);
     }
 
     #[test]

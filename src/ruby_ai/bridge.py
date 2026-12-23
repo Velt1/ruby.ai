@@ -178,6 +178,7 @@ def _handle_info(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
         query_cuda_memory_info,
         select_device,
     )
+    from ruby_ai.diagnostics import check_ffmpeg, check_nvenc, diagnose_gpu
     from ruby_ai.models import MODEL_REGISTRY
 
     device_payload: dict[str, Any]
@@ -211,12 +212,7 @@ def _handle_info(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
 
     cuda_avail = bool(torch.cuda.is_available())
     nv_hw = detect_nvidia_gpu_hardware()
-    cuda_warning: str | None = None
-    if not cuda_avail and nv_hw is not None:
-        cuda_warning = (
-            f"NVIDIA GPU erkannt ({nv_hw['name']}, Treiber {nv_hw['driver_version']}), "
-            "aber CUDA ist in PyTorch inaktiv. Bitte NVIDIA-Treiber (>= 560) aktualisieren."
-        )
+    gpu_check = diagnose_gpu(nv_hw)
 
     mps_backend = getattr(torch.backends, "mps", None)
     ffmpeg_path = shutil.which("ffmpeg")
@@ -230,6 +226,12 @@ def _handle_info(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     nvenc_error: str | None = None
     if ffmpeg_path and "h264_nvenc" in encoders and (cuda_avail or nv_hw is not None):
         nvenc_usable, nvenc_error = probe_encoder_usable("h264_nvenc")
+
+    checks = [
+        gpu_check,
+        check_ffmpeg(ffmpeg_path, ffprobe_path),
+        check_nvenc(nvenc_usable, nvenc_error, gpu_check),
+    ]
 
     presets_payload = [{"key": key, **values} for key, values in PRESETS.items()]
     export_targets_payload = [{"key": key, **values} for key, values in EXPORT_TARGETS.items()]
@@ -261,7 +263,7 @@ def _handle_info(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
             "mps_available": bool(mps_backend and mps_backend.is_available()),
             "nvidia_gpu_hardware": nv_hw["name"] if nv_hw else None,
             "nvidia_driver_version": nv_hw["driver_version"] if nv_hw else None,
-            "cuda_warning": cuda_warning,
+            "checks": [c.to_payload() for c in checks if c is not None],
             "ffmpeg_available": ffmpeg_path is not None,
             "ffprobe_available": ffprobe_path is not None,
             "ffmpeg_path": ffmpeg_path,

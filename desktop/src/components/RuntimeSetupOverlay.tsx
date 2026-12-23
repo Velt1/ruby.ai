@@ -11,6 +11,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { explainEngineError } from "@/lib/explain-error";
+import { EngineErrorHint } from "@/components/EngineErrorHint";
 import type { RuntimeProgressEvent, RuntimeStatus } from "@/lib/types";
 
 interface RuntimeSetupOverlayProps {
@@ -86,8 +88,12 @@ export function RuntimeSetupOverlay({
           {error && (
             <Alert variant="destructive">
               <AlertCircle className="h-4 w-4" />
-              <AlertTitle>Einrichtung fehlgeschlagen</AlertTitle>
-              <AlertDescription className="text-xs break-words">{error}</AlertDescription>
+              <AlertTitle>
+                {explainEngineError(error)?.title ?? "Einrichtung fehlgeschlagen"}
+              </AlertTitle>
+              <AlertDescription className="text-xs break-words">
+                <EngineErrorHint error={error} />
+              </AlertDescription>
             </Alert>
           )}
 

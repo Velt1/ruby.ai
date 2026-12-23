@@ -1,6 +1,5 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
-  AlertTriangle,
   ArrowUpCircle,
   CheckCircle2,
   DownloadCloud,
@@ -10,7 +9,7 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { SystemCheckList } from "@/components/SystemCheckList";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -85,14 +84,22 @@ export function ModelsDoctorView({
           </Button>
         </div>
 
-        {engineInfo?.cuda_warning && (
-          <Alert variant="warning">
-            <AlertTriangle className="h-4 w-4" />
-            <AlertTitle>NVIDIA GPU-Treiber prüfen</AlertTitle>
-            <AlertDescription className="text-xs">
-              {engineInfo.cuda_warning}
-            </AlertDescription>
-          </Alert>
+        {engineInfo?.checks && engineInfo.checks.length > 0 && (
+          <Card>
+            <CardHeader>
+              <CardTitle>Automatische Systemprüfung</CardTitle>
+              <CardDescription>
+                Läuft bei jedem Start und zeigt, was fehlt und wie du es behebst.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <SystemCheckList
+                checks={engineInfo.checks}
+                onRepair={runtimeStatus?.mode === "managed" ? onRepairRuntime : undefined}
+                disabled={isJobRunning || updateBusy}
+              />
+            </CardContent>
+          </Card>
         )}
 
         {/* App, Runtime & OTA Updates Card */}
