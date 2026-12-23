@@ -60,6 +60,17 @@ class VideoInfo:
     bit_depth: int = 8
 
     @property
+    def frame_size(self) -> tuple[int, int]:
+        """Size of decoded frames after rotation, before correcting non-square pixels."""
+        if abs(self.rotation) % 180 == 90:
+            return self.height, self.width
+        return self.width, self.height
+
+    @property
+    def has_square_pixels(self) -> bool:
+        return self.frame_size == (self.display_width, self.display_height)
+
+    @property
     def is_hdr(self) -> bool:
         """Return True if the video uses HDR PQ or HLG transfer characteristics."""
         return self.color_transfer in {"smpte2084", "arib-std-b67"}
@@ -81,12 +92,27 @@ def require_binary(name: str) -> str:
     return binary
 
 
+def _square_pixel_dimensions(width: int, height: int, raw_sar: Any) -> tuple[int, int]:
+    """Stretch the shorter-stored axis of anamorphic video, so no stored detail is thrown away."""
+    try:
+        sar = Fraction(str(raw_sar).replace(":", "/"))
+    except (ValueError, ZeroDivisionError):
+        return width, height
+    # Near-square values are rounding noise; extreme ones are broken metadata.
+    if not Fraction(1, 5) <= sar <= 5 or abs(sar - 1) < Fraction(1, 100):
+        return width, height
+    if sar > 1:
+        return round(width * sar / 2) * 2, height
+    return width, round(height / sar / 2) * 2
+
+
 def parse_display_dimensions(
     width: int,
     height: int,
     stream: dict[str, Any],
 ) -> tuple[int, int, int]:
-    """Resolve display dimensions taking stream rotation metadata into account."""
+    """Resolve display dimensions from non-square pixels and stream rotation metadata."""
+    width, height = _square_pixel_dimensions(width, height, stream.get("sample_aspect_ratio"))
     raw_rotation: Any = stream.get("tags", {}).get("rotate")
     if raw_rotation is None:
         for side_data in stream.get("side_data_list", []):
@@ -738,8 +764,7 @@ def build_decode_command(
         config,
         target_w,
         target_h,
-        info.display_width,
-        info.display_height,
+        *info.frame_size,
         is_hdr=info.is_hdr,
         color_transfer=info.color_transfer,
     )
@@ -1113,8 +1138,9 @@ def extract_comparison_frame(
     else:
         target_h = infos[0].display_height
         scale_nodes = [
-            f"[{idx}:v]scale=-2:{target_h}:flags=lanczos[v{idx}]"
-            for idx in range(len(video_paths))
+            f"[{idx}:v]scale={round(info.display_width * target_h / info.display_height / 2) * 2}:"
+            f"{target_h}:flags=lanczos,setsar=1[v{idx}]"
+            for idx, info in enumerate(infos)
         ]
         inputs = "".join(f"[v{idx}]" for idx in range(len(video_paths)))
         filter_complex = ";".join(scale_nodes) + f";{inputs}hstack=inputs={len(video_paths)}[out]"

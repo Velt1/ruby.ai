@@ -158,6 +158,17 @@ def test_parse_display_dimensions_handles_rotation() -> None:
     assert parse_display_dimensions(2160, 3840, {}) == (2160, 3840, 0)
 
 
+def test_parse_display_dimensions_corrects_non_square_pixels() -> None:
+    def dims(sar: str, **extra) -> tuple[int, int, int]:
+        return parse_display_dimensions(1440, 1080, {"sample_aspect_ratio": sar, **extra})
+
+    assert dims("4:3") == (1920, 1080, 0)
+    assert dims("27:64") == (1440, 2560, 0)
+    assert dims("4:3", tags={"rotate": "90"}) == (1080, 1920, 90)
+    for ignored in ("1:1", "0:1", "N/A", "1000:1001", "99:1"):
+        assert dims(ignored) == (1440, 1080, 0)
+
+
 def test_probe_video_synthetic_clip(tmp_path: Path) -> None:
     ffmpeg_bin = require_binary("ffmpeg")
     clip = tmp_path / "sample.mp4"
