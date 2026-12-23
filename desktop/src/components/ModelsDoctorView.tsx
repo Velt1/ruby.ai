@@ -9,6 +9,7 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
+import { DiagnosticsCard } from "@/components/DiagnosticsCard";
 import { SystemCheckList } from "@/components/SystemCheckList";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,7 +22,7 @@ import {
 } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import type { EngineInfo, RuntimeStatus, UpdateState } from "@/lib/types";
+import type { DiagnosticsResult, EngineInfo, RuntimeStatus, UpdateState } from "@/lib/types";
 import { formatBytes } from "@/lib/utils";
 
 interface ModelsDoctorViewProps {
@@ -35,6 +36,8 @@ interface ModelsDoctorViewProps {
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
   onRepairRuntime: () => void;
+  onRunDiagnostics: () => Promise<DiagnosticsResult>;
+  onRevealPath: (path: string) => void;
 }
 
 export function ModelsDoctorView({
@@ -48,6 +51,8 @@ export function ModelsDoctorView({
   onCheckUpdates,
   onInstallUpdate,
   onRepairRuntime,
+  onRunDiagnostics,
+  onRevealPath,
 }: ModelsDoctorViewProps) {
   const versionLabel = appVersion ?? engineInfo?.version ?? "0.2.0";
   const updateBusy =
@@ -101,6 +106,13 @@ export function ModelsDoctorView({
             </CardContent>
           </Card>
         )}
+
+        <DiagnosticsCard
+          isJobRunning={isJobRunning}
+          disabled={!engineInfo || updateBusy}
+          onRun={onRunDiagnostics}
+          onRevealPath={onRevealPath}
+        />
 
         {/* App, Runtime & OTA Updates Card */}
         <Card>

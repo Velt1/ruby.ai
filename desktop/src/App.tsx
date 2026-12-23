@@ -640,6 +640,41 @@ export function App() {
     await engineClient.cancelJob(jobId);
   };
 
+  const runDiagnostics = () => {
+    const { preset, output_path, reference_path, ...config } = settings;
+    const recent = jobs.slice(0, 5);
+    return engineClient.runDiagnostics({
+      preset,
+      config,
+      app: { version: appVersion, runtime: runtimeStatus?.mode ?? null },
+      jobs: recent.map((job) => ({
+        mode: job.mode,
+        status: job.status,
+        preset: job.preset,
+        model: job.model,
+        frames_done: job.frames_done,
+        total_frames: job.total_frames,
+        fps: job.fps,
+        elapsed_sec: job.elapsed_sec,
+        stage: job.status_stage ?? null,
+        device: job.enhance_result?.device_label ?? null,
+        codec: job.enhance_result?.codec_used ?? null,
+        tile_size: job.enhance_result?.effective_tile_size ?? null,
+        error: job.error_message ?? null,
+      })),
+      job_running: Boolean(runningJob),
+      private: [
+        output_path,
+        reference_path,
+        ...recent.flatMap((job) => [
+          job.input_path,
+          job.filename,
+          job.enhance_result?.output_path,
+        ]),
+      ].filter((item): item is string => Boolean(item)),
+    });
+  };
+
   const handleRevealPath = async (targetPath: string) => {
     await engineClient.revealInExplorer(targetPath);
   };
@@ -731,6 +766,8 @@ export function App() {
                   if (!runningJob) void installUpdate();
                 }}
                 onRepairRuntime={repairRuntime}
+                onRunDiagnostics={runDiagnostics}
+                onRevealPath={(p) => void handleRevealPath(p)}
               />
             ) : (
               <div className="flex min-h-0 flex-1 overflow-hidden">

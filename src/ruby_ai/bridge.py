@@ -788,8 +788,26 @@ def _handle_transition(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     )
 
 
+def _handle_diagnose(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    from ruby_ai.support_report import build_report, save_report
+
+    _, config = _build_enhance_config(payload)
+    report = build_report(
+        config,
+        app=payload.get("app"),
+        jobs=payload.get("jobs"),
+        job_running=bool(payload.get("job_running")),
+        private=[str(item) for item in payload.get("private") or []],
+    )
+    path, text = save_report(report, _preview_cache_dir().parent / "diagnostics")
+    emitter.emit(
+        "result", data={"path": str(path), "text": text, "findings": report["findings"]}
+    )
+
+
 BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "info": _handle_info,
+    "diagnose": _handle_diagnose,
     "probe": _handle_probe,
     "analyze": _handle_analyze,
     "enhance": _handle_enhance,

@@ -99,6 +99,18 @@ async fn get_engine_info(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn run_diagnostics(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    let engine = state
+        .engine
+        .read()
+        .map_err(|_| "Engine state lock poisoned".to_string())?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || engine.run_sync_command("diagnose", &payload))
+        .await
+        .map_err(|err| format!("Diagnostics task failed: {err}"))?
+}
+
+#[tauri::command]
 async fn probe_video(
     state: State<'_, AppState>,
     path: String,
@@ -370,6 +382,7 @@ pub fn run() {
             get_runtime_status,
             ensure_runtime_ready,
             get_engine_info,
+            run_diagnostics,
             probe_video,
             analyze_video,
             start_job,

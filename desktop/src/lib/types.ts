@@ -238,6 +238,22 @@ export interface PipelineSettings {
   output_path: string | null;
 }
 
+export interface DiagnosticsPayload {
+  preset: string;
+  config: Record<string, unknown>;
+  app: Record<string, unknown>;
+  jobs: Record<string, unknown>[];
+  job_running: boolean;
+  /** Paths and file names that must not appear in the report. */
+  private: string[];
+}
+
+export interface DiagnosticsResult {
+  path: string;
+  text: string;
+  findings: { status: "error" | "warning" | "info"; title: string; detail: string }[];
+}
+
 export interface EnhanceJobResult {
   output_path: string;
   frames_processed: number;

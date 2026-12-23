@@ -2,6 +2,8 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  DiagnosticsPayload,
+  DiagnosticsResult,
   EngineInfo,
   JobEvent,
   JobMode,
@@ -29,6 +31,7 @@ export interface EngineClient {
   ensureRuntimeReady(forceReinstall?: boolean): Promise<RuntimeStatus>;
   subscribeRuntimeEvents(handler: (event: RuntimeProgressEvent) => void): Promise<UnlistenFn>;
   getEngineInfo(): Promise<EngineInfo>;
+  runDiagnostics(payload: DiagnosticsPayload): Promise<DiagnosticsResult>;
   probeVideo(path: string, maxShortEdge?: number, model?: string): Promise<VideoProbe>;
   analyzeVideo(path: string): Promise<VideoAnalysis>;
   startJob(
@@ -66,6 +69,10 @@ export class TauriEngineClient implements EngineClient {
 
   async getEngineInfo(): Promise<EngineInfo> {
     return invoke<EngineInfo>("get_engine_info");
+  }
+
+  async runDiagnostics(payload: DiagnosticsPayload): Promise<DiagnosticsResult> {
+    return invoke<DiagnosticsResult>("run_diagnostics", { payload });
   }
 
   async probeVideo(
