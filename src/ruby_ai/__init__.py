@@ -9,7 +9,7 @@ from ruby_ai.config import EnhanceConfig, PresetName
 if TYPE_CHECKING:
     from ruby_ai.pipeline import enhance_video
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 
 __all__ = [
     "EnhanceConfig",
