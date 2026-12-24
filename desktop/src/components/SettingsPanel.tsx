@@ -50,6 +50,11 @@ interface SettingsPanelProps {
   analysis: VideoAnalysis | null;
   settings: PipelineSettings;
   isRunning: boolean;
+  remotePcName: string | null;
+  useRemote: boolean;
+  onUseRemoteChange: (use: boolean) => void;
+  performanceMode: boolean;
+  onPerformanceModeChange: (on: boolean) => void;
   checking: boolean;
   warnings: ResourceWarning[];
   estimates: ExportEstimate[] | null;
@@ -120,6 +125,11 @@ export function SettingsPanel({
   analysis,
   settings,
   isRunning,
+  remotePcName,
+  useRemote,
+  onUseRemoteChange,
+  performanceMode,
+  onPerformanceModeChange,
   checking,
   warnings,
   estimates,
@@ -752,6 +762,41 @@ export function SettingsPanel({
 
       {/* Topaz-style Dual Action Footer */}
       <div className="border-t bg-card/80 p-4 space-y-2">
+        {!useRemote && (
+          <div
+            className="flex items-center justify-between gap-2"
+            title="Lagert vor dem Export ungenutzten Speicher großer Programme wie des Browsers aus und gibt ruby.ai Vorrang. Nichts wird geschlossen, danach ist alles wie vorher."
+          >
+            <div className="min-w-0">
+              <Label className="text-xs">Leistungsmodus</Label>
+              <p className="text-[10px] text-muted-foreground">
+                Räumt Arbeitsspeicher frei, Tabs bleiben offen
+              </p>
+            </div>
+            <Switch
+              aria-label="Leistungsmodus"
+              checked={performanceMode}
+              onCheckedChange={onPerformanceModeChange}
+            />
+          </div>
+        )}
+        {remotePcName && (
+          <div className="flex items-center justify-between gap-2">
+            <Label className="shrink-0 text-xs">Rechnen auf</Label>
+            <Select
+              value={useRemote ? "remote" : "local"}
+              onValueChange={(v) => onUseRemoteChange(v === "remote")}
+            >
+              <SelectTrigger className="h-8 min-w-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="remote">{remotePcName}</SelectItem>
+                <SelectItem value="local">Dieser PC</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        )}
         {(estimates || estimateError) && (
           <div className="space-y-1 rounded-md border bg-background/60 p-2.5 text-[11px]">
             {estimateError && <p className="break-words text-destructive">{estimateError}</p>}
@@ -816,8 +861,12 @@ export function SettingsPanel({
             variant="ghost"
             size="sm"
             className="h-8 flex-1 gap-1.5 text-xs"
-            disabled={!probe || isRunning || estimating || checking}
-            title="Misst kurz, wie lange dieses Video mit jedem Profil dauert"
+            disabled={!probe || isRunning || estimating || checking || useRemote}
+            title={
+              useRemote
+                ? "Geht nur, wenn dieser PC rechnet"
+                : "Misst kurz, wie lange dieses Video mit jedem Profil dauert"
+            }
             onClick={onEstimate}
           >
             {estimating ? (

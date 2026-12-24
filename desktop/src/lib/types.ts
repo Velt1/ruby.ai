@@ -246,7 +246,29 @@ export interface ExportPayload {
   duration_sec?: number | null;
   bitrate_kbps?: number;
   reference_path?: string | null;
+  /** Compute on the paired PC instead of this one. */
+  remote?: boolean;
+  /** Free memory and prefer the export while it runs. */
+  performance?: boolean;
   config: Record<string, unknown>;
+}
+
+export interface PairedPc {
+  name: string;
+}
+
+export interface SharingInfo {
+  name: string;
+  code: string;
+  tailscale: boolean;
+}
+
+export interface HostJobEvent {
+  id: string;
+  client: string;
+  name: string;
+  state: "waiting" | "running" | "completed" | "failed" | "cancelled";
+  percent: number | null;
 }
 
 export interface QueuedExport {
@@ -396,6 +418,7 @@ export interface JobRecord {
   filename: string;
   preset: string;
   model: string;
+  remote?: boolean;
   status: JobStatus;
   frames_done: number;
   total_frames: number | null;

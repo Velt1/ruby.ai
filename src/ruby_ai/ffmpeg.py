@@ -16,11 +16,14 @@ from typing import Any
 
 from ruby_ai.config import EXPORT_TARGETS, EnhanceConfig
 
+# Set by the performance mode, because Windows does not pass a higher priority on to children.
+extra_creation_flags = 0
+
 
 def subprocess_creation_flags() -> int:
     """Suppress transient console windows when spawning helper processes on Windows."""
     if platform.system() == "Windows":
-        return getattr(subprocess, "CREATE_NO_WINDOW", 0x0800_0000)
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0x0800_0000) | extra_creation_flags
     return 0
 
 

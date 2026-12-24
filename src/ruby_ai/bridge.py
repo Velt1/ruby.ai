@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import fields
 from pathlib import Path
 from typing import Any, TextIO, cast
@@ -396,7 +397,64 @@ def _handle_analyze(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
 
 
 def _resume_dir() -> Path:
+    # Exports for a paired PC are kept apart, so that they do not show up in the own list.
+    if folder := os.environ.get("RUBY_AI_RESUME_DIR"):
+        return Path(folder)
     return _preview_cache_dir().parent / "resume"
+
+
+def _remote_dir() -> Path:
+    return _preview_cache_dir().parent / "remote"
+
+
+@contextlib.contextmanager
+def _export_turn(emitter: BridgeEmitter, job_id: str, *, performance: bool) -> Iterator[None]:
+    """Share the graphics card fairly between own exports and those of a paired PC."""
+    from ruby_ai.performance import free_memory, priority
+    from ruby_ai.remote import gpu_turn, keep_awake
+
+    keep_awake()
+    status_cb = _make_status_callback(emitter, job_id=job_id)
+    with gpu_turn(
+        _preview_cache_dir().parent / "export.lock",
+        lambda: status_cb("queue", "Wartet, bis der andere Export auf diesem PC fertig ist…", None),
+    ):
+        if not performance:
+            yield
+            return
+        status_cb("memory", "Räume Arbeitsspeicher für den Export frei…", None)
+        if freed := free_memory():
+            amount = f"{freed.gigabytes:.1f}".replace(".", ",")
+            status_cb(
+                "memory",
+                f"{amount} GB Arbeitsspeicher freigeräumt",
+                f"Ausgelagert: {', '.join(freed.programs[:4])}",
+            )
+        with priority():
+            yield
+
+
+def _run_on_paired_pc(
+    payload: dict[str, Any],
+    emitter: BridgeEmitter,
+    mode: str,
+    place: Callable[[str], Path],
+) -> dict[str, Any]:
+    from ruby_ai.remote import RemoteError, load_peer, run_remote_job
+
+    peer = load_peer(_remote_dir())
+    if peer is None:
+        raise RemoteError("Es ist kein anderer PC verbunden.")
+    job_id = str(payload.get("job_id") or "job")
+
+    def emit(event: dict[str, Any]) -> None:
+        values = {key: value for key, value in event.items() if key != "type"}
+        emitter.emit(str(event["type"]), **(values | {"job_id": job_id}))
+
+    result = run_remote_job(peer, mode, payload, emit, place)
+    core = result.get("enhance_result", result)
+    core["device_label"] = f"{core.get('device_label')} ({peer['name']})"
+    return result
 
 
 # The displayed speed covers recent frames only, so that it reacts to changes within seconds.
@@ -565,6 +623,21 @@ def _handle_enhance(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
         model=config.model,
     )
 
+    if payload.get("remote"):
+        remote_result = _run_on_paired_pc(
+            payload, emitter, "enhance", lambda _name: output_path
+        )
+        remote_result |= _build_preview_pair(
+            input_path,
+            output_path,
+            _preview_cache_dir() / job_id,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            hdr_to_sdr=config.hdr_to_sdr,
+        )
+        emitter.emit("completed", job_id=job_id, mode="enhance", result=remote_result)
+        return
+
     status_cb = _make_status_callback(emitter, job_id=job_id)
     checkpoint = ExportCheckpoint(
         _resume_dir(),
@@ -575,17 +648,18 @@ def _handle_enhance(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
         duration_sec=duration_sec,
         meta={key: value for key, value in payload.items() if key != "job_id"},
     )
-    result = enhance_video(
-        input_path,
-        output_path,
-        config,
-        start_sec=start_sec,
-        duration_sec=duration_sec,
-        show_progress=False,
-        on_progress=_make_progress_callback(emitter, job_id=job_id, stage="enhance"),
-        on_status=status_cb,
-        checkpoint=checkpoint,
-    )
+    with _export_turn(emitter, job_id, performance=bool(payload.get("performance"))):
+        result = enhance_video(
+            input_path,
+            output_path,
+            config,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            show_progress=False,
+            on_progress=_make_progress_callback(emitter, job_id=job_id, stage="enhance"),
+            on_status=status_cb,
+            checkpoint=checkpoint,
+        )
 
     pair: dict[str, str | None] = dict(_EMPTY_PREVIEW_PAIR)
     if payload.get("extract_preview_pair", True):
@@ -672,20 +746,31 @@ def _run_comparison_job(
         model=config.model,
     )
 
+    if payload.get("remote"):
+        request = payload | {
+            "start_sec": start_sec,
+            "duration_sec": duration_sec,
+            "bitrate_kbps": bitrate_kbps,
+        }
+        result = _run_on_paired_pc(request, emitter, mode, lambda name: output_dir / name)
+        emitter.emit("completed", job_id=job_id, mode=mode, result=result)
+        return
+
     status_cb = _make_status_callback(emitter, job_id=job_id)
-    report = run_benchmark_detailed(
-        input_path,
-        output_dir,
-        config,
-        start_sec=start_sec,
-        duration_sec=duration_sec,
-        bitrate_kbps=bitrate_kbps,
-        reference_path=reference_path,
-        show_progress=False,
-        on_progress=_make_progress_callback(emitter, job_id=job_id, stage=mode),
-        on_status=status_cb,
-        fast_baseline=fast_baseline,
-    )
+    with _export_turn(emitter, job_id, performance=bool(payload.get("performance"))):
+        report = run_benchmark_detailed(
+            input_path,
+            output_dir,
+            config,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            bitrate_kbps=bitrate_kbps,
+            reference_path=reference_path,
+            show_progress=False,
+            on_progress=_make_progress_callback(emitter, job_id=job_id, stage=mode),
+            on_status=status_cb,
+            fast_baseline=fast_baseline,
+        )
 
     compare_ts = max(0.1, duration_sec * 0.5)
     before_file = output_dir / "before_frame.png"
@@ -856,10 +941,9 @@ def _handle_diagnose(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
 
 
 def _handle_preflight(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
-    del payload
     from ruby_ai.preflight import check_resources
 
-    emitter.emit("result", data=check_resources())
+    emitter.emit("result", data=check_resources(performance=bool(payload.get("performance"))))
 
 
 def _handle_estimate(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
@@ -976,6 +1060,26 @@ def _handle_compare(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     )
 
 
+def _handle_pair(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    """Connect to the PC of a pairing code, forget it, or tell which one is connected."""
+    from ruby_ai.remote import load_peer, pair, unpair
+
+    if payload.get("forget"):
+        unpair(_remote_dir())
+    if code := payload.get("code"):
+        pair(_remote_dir(), str(code))
+    peer = load_peer(_remote_dir())
+    emitter.emit("result", data={"name": peer["name"]} if peer else None)
+
+
+def _handle_remote_cancel(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    from ruby_ai.remote import cancel_remote_job, load_peer
+
+    if peer := load_peer(_remote_dir()):
+        cancel_remote_job(peer, str(payload["job_id"]))
+    emitter.emit("result", data=True)
+
+
 BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "info": _handle_info,
     "diagnose": _handle_diagnose,
@@ -983,6 +1087,8 @@ BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "estimate": _handle_estimate,
     "interrupted": _handle_interrupted,
     "compare": _handle_compare,
+    "pair": _handle_pair,
+    "remote_cancel": _handle_remote_cancel,
     "probe": _handle_probe,
     "analyze": _handle_analyze,
     "enhance": _handle_enhance,
@@ -1029,6 +1135,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     command = args[0]
+    if command == "serve":
+        # Runs as long as the app keeps standard input open, so it cannot be read to its end.
+        from ruby_ai.remote import serve
+
+        emitter = BridgeEmitter()
+        try:
+            serve(_remote_dir(), emitter.emit, new_code="--new-code" in args)
+        except Exception as exc:
+            emitter.emit("error", message=str(exc))
+            return 1
+        return 0
     raw_stdin = sys.stdin.read().strip() if sys.stdin is not None else ""
     if raw_stdin:
         try:

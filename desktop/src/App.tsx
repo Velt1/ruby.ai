@@ -18,6 +18,7 @@ import { engineClient } from "@/lib/engine-client";
 import { explainEngineError } from "@/lib/explain-error";
 import { jobOutputPath, loadHistory, saveHistory } from "@/lib/job-history";
 import { useAppUpdater } from "@/lib/use-updater";
+import { useRemotePc } from "@/lib/use-remote-pc";
 import { useExportQueue } from "@/lib/use-export-queue";
 import type {
   AppView,
@@ -39,6 +40,8 @@ import type {
   VideoAnalysis,
   VideoProbe,
 } from "@/lib/types";
+
+const PERFORMANCE_KEY = "ruby-ai.performance-mode";
 
 const DEFAULT_SETTINGS: PipelineSettings = {
   preset: "social-crisp",
@@ -102,6 +105,8 @@ function applyJobEvent(job: JobRecord, ev: JobEvent): JobRecord {
       fps: ev.fps,
       elapsed_sec: ev.elapsed_sec,
       eta_sec: ev.eta_sec,
+      status_message: undefined,
+      status_detail: null,
     };
   }
   if (ev.type === "completed") {
@@ -194,6 +199,10 @@ export function App() {
 
   const [jobs, setJobs] = useState<JobRecord[]>(loadHistory);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const remotePc = useRemotePc(engineInfo !== null && runtimeStatus?.ready !== false);
+  const [performanceMode, setPerformanceMode] = useState(
+    () => localStorage.getItem(PERFORMANCE_KEY) !== "0"
+  );
   const [checking, setChecking] = useState(false);
   const [warnings, setWarnings] = useState<ResourceWarning[]>([]);
   const [estimating, setEstimating] = useState(false);
@@ -645,6 +654,8 @@ export function App() {
     duration_sec: settings.duration_sec,
     bitrate_kbps: settings.bitrate_kbps,
     reference_path: settings.reference_path,
+    remote: remotePc.useRemote,
+    performance: performanceMode,
     config: {
       model: settings.model,
       export_target: settings.export_target,
@@ -689,6 +700,7 @@ export function App() {
       filename: payload.input_path.split(/[\\/]/).pop() ?? payload.input_path,
       preset: payload.preset,
       model: String(payload.config.model ?? ""),
+      remote: payload.remote,
       status: "running",
       frames_done: 0,
       total_frames: null,
@@ -737,10 +749,11 @@ export function App() {
     setProbeError(null);
     setWarnings([]);
     const payload = buildPayload(probe.path);
-    if (!skipCheck) {
+    // The check looks at this PC only, which hardly works during a remote export.
+    if (!skipCheck && !payload.remote) {
       setChecking(true);
       try {
-        const found = await engineClient.checkResources();
+        const found = await engineClient.checkResources(performanceMode);
         setWarnings(found);
         if (found.length > 0) return;
       } catch {
@@ -839,6 +852,10 @@ export function App() {
     // Whoever stops an export does not expect the next one to start right away.
     exportQueue.setActive(false);
     await engineClient.cancelJob(jobId);
+    if (jobs.some((job) => job.job_id === jobId && job.remote)) {
+      // If the other PC cannot be reached, it stops by itself after ten minutes.
+      await engineClient.cancelRemoteJob(jobId).catch(() => {});
+    }
   };
 
   const runDiagnostics = () => {
@@ -960,11 +977,12 @@ export function App() {
                 loadingInfo={loadingInfo}
                 runtimeStatus={runtimeStatus}
                 updateState={updateState}
-                isJobRunning={Boolean(runningJob)}
+                isJobRunning={Boolean(runningJob) || remotePc.hostJobs.length > 0}
+                remotePc={remotePc}
                 onRefreshInfo={refreshSystem}
                 onCheckUpdates={() => void checkForUpdates(false)}
                 onInstallUpdate={() => {
-                  if (!runningJob) void installUpdate();
+                  if (!runningJob && remotePc.hostJobs.length === 0) void installUpdate();
                 }}
                 onRepairRuntime={repairRuntime}
                 onRunDiagnostics={runDiagnostics}
@@ -1029,6 +1047,14 @@ export function App() {
                   onUpdateSettings={handleUpdateSettings}
                   onPickOutput={() => void handlePickOutput()}
                   onPickReference={() => void handlePickReference()}
+                  remotePcName={remotePc.peer?.name ?? null}
+                  useRemote={remotePc.useRemote}
+                  onUseRemoteChange={remotePc.setUseRemote}
+                  performanceMode={performanceMode}
+                  onPerformanceModeChange={(on) => {
+                    localStorage.setItem(PERFORMANCE_KEY, on ? "1" : "0");
+                    setPerformanceMode(on);
+                  }}
                   checking={checking}
                   warnings={warnings}
                   estimates={estimates}
@@ -1053,9 +1079,9 @@ export function App() {
         {!needsSetupOverlay && showNotification && (
           <UpdateNotification
             updateState={updateState}
-            isJobRunning={Boolean(runningJob)}
+            isJobRunning={Boolean(runningJob) || remotePc.hostJobs.length > 0}
             onInstall={() => {
-              if (!runningJob) void installUpdate();
+              if (!runningJob && remotePc.hostJobs.length === 0) void installUpdate();
             }}
             onRetryCheck={() => void checkForUpdates(false)}
             onDismiss={dismissNotification}

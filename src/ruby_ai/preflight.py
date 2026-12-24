@@ -12,10 +12,16 @@ from ruby_ai.config import EnhanceConfig, resolve_target_dimensions
 from ruby_ai.support_report import WINDOWS_FACTS, powershell_json, resource_warnings
 
 
-def check_resources() -> dict[str, Any]:
-    """Return plain-language warnings about memory, power, and VRAM without loading PyTorch."""
-    from ruby_ai.device import detect_nvidia_free_vram_gb
+def check_resources(*, performance: bool = False) -> dict[str, Any]:
+    """Return plain-language warnings about memory, power, and VRAM without loading PyTorch.
 
+    The performance mode frees memory first, so that only a remaining shortage is reported.
+    """
+    from ruby_ai.device import detect_nvidia_free_vram_gb
+    from ruby_ai.performance import free_memory
+
+    if performance:
+        free_memory()
     system = powershell_json(WINDOWS_FACTS) or {}
     return {"warnings": resource_warnings(system, detect_nvidia_free_vram_gb())}
 

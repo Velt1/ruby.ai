@@ -7,13 +7,16 @@ import type {
   EngineInfo,
   ExportEstimate,
   ExportPayload,
+  HostJobEvent,
   InterruptedExport,
   JobEvent,
   JobMode,
   OpenedComparison,
+  PairedPc,
   ResourceWarning,
   RuntimeProgressEvent,
   RuntimeStatus,
+  SharingInfo,
   TransitionPayload,
   VideoAnalysis,
   VideoProbe,
@@ -23,9 +26,15 @@ export interface EngineClient {
   getRuntimeStatus(): Promise<RuntimeStatus>;
   ensureRuntimeReady(forceReinstall?: boolean): Promise<RuntimeStatus>;
   subscribeRuntimeEvents(handler: (event: RuntimeProgressEvent) => void): Promise<UnlistenFn>;
+  startSharing(newCode: boolean): Promise<SharingInfo>;
+  stopSharing(): Promise<void>;
+  /** Without arguments, returns the PC that is paired already. */
+  pairPc(options?: { code?: string; forget?: boolean }): Promise<PairedPc | null>;
+  cancelRemoteJob(jobId: string): Promise<void>;
+  subscribeHostEvents(handler: (event: HostJobEvent) => void): Promise<UnlistenFn>;
   getEngineInfo(): Promise<EngineInfo>;
   runDiagnostics(payload: DiagnosticsPayload): Promise<DiagnosticsResult>;
-  checkResources(): Promise<ResourceWarning[]>;
+  checkResources(performance: boolean): Promise<ResourceWarning[]>;
   estimateExports(payload: ExportPayload): Promise<ExportEstimate[]>;
   listInterrupted(discard?: string): Promise<InterruptedExport[]>;
   /** Resolves to `null` when the original could not be found by its name. */
@@ -78,8 +87,11 @@ export class TauriEngineClient implements EngineClient {
     return invoke<DiagnosticsResult>("run_diagnostics", { payload });
   }
 
-  async checkResources(): Promise<ResourceWarning[]> {
-    return (await invoke<{ warnings: ResourceWarning[] }>("check_resources")).warnings;
+  async checkResources(performance: boolean): Promise<ResourceWarning[]> {
+    const result = await invoke<{ warnings: ResourceWarning[] }>("check_resources", {
+      performance,
+    });
+    return result.warnings;
   }
 
   async estimateExports(payload: ExportPayload): Promise<ExportEstimate[]> {
@@ -94,6 +106,26 @@ export class TauriEngineClient implements EngineClient {
     return invoke<OpenedComparison | null>("open_comparison", {
       payload: { output_path: outputPath, input_path: inputPath ?? null },
     });
+  }
+
+  async startSharing(newCode: boolean): Promise<SharingInfo> {
+    return invoke<SharingInfo>("start_sharing", { newCode });
+  }
+
+  async stopSharing(): Promise<void> {
+    await invoke("stop_sharing");
+  }
+
+  async pairPc(options: { code?: string; forget?: boolean } = {}): Promise<PairedPc | null> {
+    return invoke<PairedPc | null>("pair_pc", options);
+  }
+
+  async cancelRemoteJob(jobId: string): Promise<void> {
+    await invoke("cancel_remote_job", { jobId });
+  }
+
+  async subscribeHostEvents(handler: (event: HostJobEvent) => void): Promise<UnlistenFn> {
+    return listen<HostJobEvent>("ruby://host-event", (ev) => handler(ev.payload));
   }
 
   async probeVideo(

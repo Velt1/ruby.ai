@@ -2,10 +2,12 @@ mod cloud;
 mod engine;
 mod jobs;
 mod runtime;
+mod sharing;
 
 use engine::{find_workspace_ready, EngineLocator};
 use jobs::JobManager;
 use runtime::{RuntimeManager, RuntimeProgressEvent, RuntimeStatus};
+use sharing::Sharing;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
@@ -20,6 +22,7 @@ struct AppState {
     engine: RwLock<EngineLocator>,
     runtime: RuntimeManager,
     jobs: JobManager,
+    sharing: Sharing,
     setup_in_progress: AtomicBool,
 }
 
@@ -69,6 +72,8 @@ async fn ensure_runtime_ready(
         return Err("Runtime-Einrichtung läuft bereits.".to_string());
     }
     let _guard = SetupFlagGuard(&state.setup_in_progress);
+    // A running worker would keep files of the runtime open.
+    state.sharing.stop();
 
     let app_handle = app.clone();
     let next_status = state
@@ -120,8 +125,11 @@ async fn run_diagnostics(state: State<'_, AppState>, payload: Value) -> Result<V
 
 /// Quick look at memory, power, and VRAM before an export starts.
 #[tauri::command]
-async fn check_resources(state: State<'_, AppState>) -> Result<Value, String> {
-    run_bridge(state, "preflight", json!({})).await
+async fn check_resources(
+    state: State<'_, AppState>,
+    performance: bool,
+) -> Result<Value, String> {
+    run_bridge(state, "preflight", json!({ "performance": performance })).await
 }
 
 #[tauri::command]
@@ -133,6 +141,48 @@ async fn estimate_exports(state: State<'_, AppState>, payload: Value) -> Result<
 #[tauri::command]
 async fn open_comparison(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
     run_bridge(state, "compare", payload).await
+}
+
+/// Let a paired PC use this graphics card; returns the pairing code.
+#[tauri::command]
+async fn start_sharing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    new_code: bool,
+) -> Result<Value, String> {
+    let engine = state
+        .engine
+        .read()
+        .map_err(|_| "Engine state lock poisoned".to_string())?
+        .clone();
+    let sharing = state.sharing.clone();
+    tauri::async_runtime::spawn_blocking(move || sharing.start(&app, &engine, new_code))
+        .await
+        .map_err(|err| format!("Sharing task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn stop_sharing(state: State<'_, AppState>) -> Result<(), String> {
+    let sharing = state.sharing.clone();
+    tauri::async_runtime::spawn_blocking(move || sharing.stop())
+        .await
+        .map_err(|err| format!("Sharing task failed: {err}"))
+}
+
+/// Connect to the PC of a pairing code, forget it, or return the connected one.
+#[tauri::command]
+async fn pair_pc(
+    state: State<'_, AppState>,
+    code: Option<String>,
+    forget: Option<bool>,
+) -> Result<Value, String> {
+    run_bridge(state, "pair", json!({ "code": code, "forget": forget })).await
+}
+
+/// Stop the part of a cancelled job that runs on the paired PC.
+#[tauri::command]
+async fn cancel_remote_job(state: State<'_, AppState>, job_id: String) -> Result<Value, String> {
+    run_bridge(state, "remote_cancel", json!({ "job_id": job_id })).await
 }
 
 /// List exports that can be continued, optionally deleting one of them first.
@@ -408,6 +458,7 @@ pub fn run() {
                 engine: RwLock::new(engine),
                 runtime,
                 jobs: JobManager::new(),
+                sharing: Sharing::default(),
                 setup_in_progress: AtomicBool::new(false),
             });
             Ok(())
@@ -421,6 +472,10 @@ pub fn run() {
             estimate_exports,
             list_interrupted,
             open_comparison,
+            start_sharing,
+            stop_sharing,
+            pair_pc,
+            cancel_remote_job,
             probe_video,
             analyze_video,
             start_job,
@@ -438,6 +493,7 @@ pub fn run() {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 let cloud_urls = state.jobs.cloud_cancel_urls(None);
                 state.jobs.cancel_all();
+                state.sharing.stop();
                 for url in cloud_urls {
                     tauri::async_runtime::block_on(cloud::cancel_request(url));
                 }

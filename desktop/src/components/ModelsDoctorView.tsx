@@ -10,6 +10,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { DiagnosticsCard } from "@/components/DiagnosticsCard";
+import { RemotePcCard } from "@/components/RemotePcCard";
 import { SystemCheckList } from "@/components/SystemCheckList";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,6 +24,7 @@ import {
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import type { DiagnosticsResult, EngineInfo, RuntimeStatus, UpdateState } from "@/lib/types";
+import type { RemotePc } from "@/lib/use-remote-pc";
 import { formatBytes } from "@/lib/utils";
 
 interface ModelsDoctorViewProps {
@@ -32,6 +34,7 @@ interface ModelsDoctorViewProps {
   runtimeStatus: RuntimeStatus | null;
   updateState: UpdateState;
   isJobRunning: boolean;
+  remotePc: RemotePc;
   onRefreshInfo: () => void;
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
@@ -47,6 +50,7 @@ export function ModelsDoctorView({
   runtimeStatus,
   updateState,
   isJobRunning,
+  remotePc,
   onRefreshInfo,
   onCheckUpdates,
   onInstallUpdate,
@@ -106,6 +110,12 @@ export function ModelsDoctorView({
             </CardContent>
           </Card>
         )}
+
+        <RemotePcCard
+          remote={remotePc}
+          isJobRunning={isJobRunning}
+          disabled={!engineInfo || updateBusy}
+        />
 
         <DiagnosticsCard
           isJobRunning={isJobRunning}

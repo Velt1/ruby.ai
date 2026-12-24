@@ -290,7 +290,7 @@ export function PreviewStage({
               <div className="flex items-center gap-2 text-xs">
                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
                 <span className="font-medium truncate">
-                  {activeJob.frames_done === 0 && activeJob.status_message
+                  {activeJob.status_message
                     ? activeJob.status_message
                     : activeJob.mode === "preview"
                       ? "2s Social-Vorschau"

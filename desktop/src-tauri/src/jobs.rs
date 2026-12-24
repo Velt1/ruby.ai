@@ -98,7 +98,7 @@ impl JobManager {
     }
 }
 
-fn kill_process_tree(pid: u32) {
+pub fn kill_process_tree(pid: u32) {
     #[cfg(target_os = "windows")]
     {
         let mut cmd = Command::new("taskkill");

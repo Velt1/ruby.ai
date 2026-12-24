@@ -187,6 +187,19 @@ impl EngineLocator {
         Ok(child)
     }
 
+    /// Start the worker that shares this PC. Its standard input must stay open.
+    pub fn spawn_host(&self, new_code: bool) -> Result<Child, String> {
+        let mut cmd = self.build_command("serve");
+        if new_code {
+            cmd.arg("--new-code");
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .map_err(|err| format!("Failed to start Python bridge: {err}"))
+    }
+
     fn build_command(&self, subcommand: &str) -> Command {
         let mut cmd = Command::new(&self.python_bin);
         cmd.args(["-m", "ruby_ai.bridge", subcommand]);
