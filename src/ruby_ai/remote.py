@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,7 +39,7 @@ from ruby_ai import __version__
 from ruby_ai.ffmpeg import subprocess_creation_flags
 
 PROTOCOL = 1
-DEFAULT_PORT = 47815
+DEFAULT_PORT = int(os.environ.get("RUBY_AI_REMOTE_PORT") or 47815)
 CHUNK_BYTES = 4 * 1024 * 1024
 VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
 
@@ -49,6 +50,7 @@ _POLL_SEC = 10.0
 _LOST_CLIENT_SEC = 600.0
 _LOST_HOST_SEC = 300.0
 _KEEP_FILES_SEC = 24 * 3600
+_ASK_SEC = 120.0
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 _INPUT_NAME = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{3,4}")
 _JOB_ID = re.compile(r"[0-9a-f]{24}")
@@ -189,6 +191,127 @@ def unpair(root: Path) -> None:
     (root / "peer.json").unlink(missing_ok=True)
 
 
+# --- Tailscale -----------------------------------------------------------------------------------
+
+
+def _in_tailscale(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.version == 4 and ip in _TAILSCALE
+
+
+def tailscale_pcs() -> list[dict[str, Any]] | None:
+    """Return the other Windows PCs in the Tailscale network, or None without Tailscale."""
+    folder = Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Tailscale"
+    program = shutil.which("tailscale") or str(folder / "tailscale.exe")
+    try:
+        answer = subprocess.run(
+            [program, "status", "--json"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=True,
+            creationflags=subprocess_creation_flags(),
+        )
+        status = json.loads(answer.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if status.get("BackendState") != "Running":
+        return None
+    found = []
+    for peer in (status.get("Peer") or {}).values():
+        address = next((ip for ip in peer.get("TailscaleIPs") or [] if _in_tailscale(ip)), None)
+        if address and peer.get("OS") == "windows":
+            name = str(peer.get("HostName") or address)
+            found.append({"name": name, "ip": address, "online": bool(peer.get("Online"))})
+    return sorted(found, key=lambda pc: (not pc["online"], pc["name"].lower()))
+
+
+def _ask(address: str, method: str, path: str, *, timeout: float) -> dict[str, Any]:
+    connection = http.client.HTTPConnection(address, DEFAULT_PORT, timeout=timeout)
+    try:
+        connection.request(method, path)
+        response = connection.getresponse()
+        answer = json.loads(response.read(65536))
+    finally:
+        connection.close()
+    if response.status != 200 or not isinstance(answer, dict):
+        raise OSError("unexpected answer")
+    return answer
+
+
+def discover() -> dict[str, Any]:
+    """List the PCs in the Tailscale network and mark those that share their power."""
+    pcs = tailscale_pcs()
+
+    def check(pc: dict[str, Any]) -> dict[str, Any]:
+        shares = False
+        if pc["online"]:
+            with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+                shares = "ruby_ai" in _ask(pc["ip"], "GET", "/about", timeout=3)
+        return pc | {"shares": shares}
+
+    with ThreadPoolExecutor(16) as pool:
+        return {"tailscale": pcs is not None, "pcs": list(pool.map(check, pcs or []))}
+
+
+def pair_device(root: Path, address: str) -> dict[str, Any]:
+    """Ask a PC in the Tailscale network for access and wait until its owner decides."""
+    if not _in_tailscale(address):
+        raise RemoteError("Das ist keine Tailscale-Adresse.")
+    deadline = time.monotonic() + _ASK_SEC
+    while True:
+        try:
+            answer = _ask(address, "POST", "/pair", timeout=10)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise RemoteError(
+                "Der andere PC antwortet nicht. Ist dort die Freigabe in ruby.ai eingeschaltet?"
+            ) from exc
+        if answer.get("state") == "allowed":
+            break
+        if answer.get("state") == "denied":
+            raise RemoteError("Die Anfrage wurde auf dem anderen PC abgelehnt.")
+        if time.monotonic() > deadline:
+            raise RemoteError(
+                "Auf dem anderen PC hat noch niemand zugestimmt. Bitte dort unter "
+                "„Modelle & System“ auf „Erlauben“ klicken und dann noch einmal verbinden."
+            )
+        time.sleep(2)
+    peer = {
+        "name": str(answer["name"]),
+        "addresses": [address],
+        "port": DEFAULT_PORT,
+        "key": str(answer["key"]),
+        "device": str(answer["device"]),
+    }
+    RemoteClient(peer).hello()
+    _save_json(root / "peer.json", peer)
+    return peer
+
+
+def firewall_blocks_us() -> bool:
+    """Tell whether Windows was told to refuse connections to this program."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+
+    program = os.path.realpath(getattr(sys, "_base_executable", sys.executable)).lower()
+    path = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
+    with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as rules:
+        for index in range(winreg.QueryInfoKey(rules)[1]):
+            rule = f"|{winreg.EnumValue(rules, index)[1]}|".lower()
+            if (
+                f"|app={program}|" in rule
+                and "|action=block|" in rule
+                and "|active=true|" in rule
+                and "|dir=in|" in rule
+                and "|protocol=17|" not in rule
+            ):
+                return True
+    return False
+
+
 # --- Signatures ----------------------------------------------------------------------------------
 
 
@@ -241,9 +364,73 @@ class RemoteHost:
         self._turn = threading.Lock()
         self._uploads = threading.Lock()
         self._nonces: dict[str, float] = {}
+        saved = (_load_json(root / "host.json") or {}).get("devices")
+        # Every allowed device has its own key, so that a single one can be locked out again.
+        self.devices: dict[str, dict[str, str]] = saved if isinstance(saved, dict) else {}
+        self.requests: dict[str, dict[str, Any]] = {}
         self.clean_up()
 
     # Access -----------------------------------------------------------------
+
+    def key_of(self, device: str | None) -> str | None:
+        """Return the secret of a paired device, or the one of the pairing code."""
+        if device is None:
+            return self.key
+        entry = self.devices.get(device)
+        return entry["key"] if entry else None
+
+    def save(self) -> None:
+        _save_json(self.root / "host.json", {"key": self.key, "devices": self.devices})
+
+    def ask_for_access(self, address: str) -> dict[str, Any]:
+        """Handle the wish of a Tailscale device to compute here. Tailscale vouches for it."""
+        with self.changed:
+            entry = self.devices.get(address)
+            request = self.requests.get(address)
+        if entry:
+            name = socket.gethostname()
+            return {"state": "allowed", "name": name, "device": address, "key": entry["key"]}
+        now = time.monotonic()
+        if request and request["denied"] and now - request["seen"] < 10:
+            return {"state": "denied"}
+        if request is None or request["denied"]:
+            known = {pc["ip"]: pc["name"] for pc in tailscale_pcs() or []}
+            request = {"name": known.get(address, address), "denied": False}
+        with self.changed:
+            self.requests[address] = request | {"seen": now}
+        self.report_access()
+        return {"state": "pending"}
+
+    def report_access(self) -> None:
+        now = time.monotonic()
+        with self.changed:
+            allowed = [{"ip": ip, "name": item["name"]} for ip, item in self.devices.items()]
+            waiting = [
+                {"ip": ip, "name": item["name"]}
+                for ip, item in self.requests.items()
+                if not item["denied"] and now - item["seen"] < 15
+            ]
+        self.notify(
+            "host_access",
+            allowed=allowed,
+            requests=waiting,
+            firewall_blocked=firewall_blocks_us(),
+        )
+
+    def decide(self, action: str, address: str, name: str) -> None:
+        """Apply what the owner of this PC chose in the app."""
+        if action in {"allow", "deny", "remove"} and not _in_tailscale(address):
+            return
+        with self.changed:
+            if action == "allow" and address not in self.devices:
+                self.devices[address] = {"name": name[:60], "key": secrets.token_hex(32)}
+                self.requests.pop(address, None)
+            elif action == "deny" and address in self.requests:
+                self.requests[address] |= {"denied": True, "seen": time.monotonic()}
+            elif action == "remove":
+                self.devices.pop(address, None)
+            self.save()
+        self.report_access()
 
     def fresh(self, nonce: str, sent: float) -> bool:
         """Accept every signed request only once and only for a short time."""
@@ -610,6 +797,7 @@ class _Handler(BaseHTTPRequestHandler):
     timeout = 60
     disable_nagle_algorithm = True
     server: _Server
+    key: str = ""
 
     def log_message(self, *_args: Any) -> None:
         pass
@@ -619,8 +807,30 @@ class _Handler(BaseHTTPRequestHandler):
 
     do_POST = do_PUT = do_DELETE = do_GET
 
+    def _open_request(self) -> dict[str, Any] | None:
+        """Answer the only two questions a device may ask before it is paired."""
+        # Both ends must be Tailscale addresses: only then is the sender proven and the key safe.
+        sender, receiver = self.client_address[0], self.connection.getsockname()[0]
+        if not (_in_tailscale(sender) and _in_tailscale(receiver)):
+            return None
+        if (self.command, self.path) == ("GET", "/about"):
+            return {"ruby_ai": __version__}
+        if (self.command, self.path) == ("POST", "/pair"):
+            return self.server.host.ask_for_access(sender)
+        return None
+
     def _answer(self) -> None:
         host = self.server.host
+        if "X-Ruby-Sign" not in self.headers:
+            self.close_connection = True
+            opened = self._open_request()
+            status = 401 if opened is None else 200
+            return self._send(status, json.dumps(opened or {}).encode(), nonce="")
+        key = host.key_of(self.headers.get("X-Ruby-Device"))
+        if key is None:
+            self.close_connection = True
+            return self._send(401, b"{}", nonce="")
+        self.key = key
         nonce = self.headers.get("X-Ruby-Nonce", "")
         try:
             sent = float(self.headers.get("X-Ruby-Time", ""))
@@ -632,7 +842,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(400, b"{}", nonce="")
         body = self.rfile.read(length)
         expected = _sign(
-            host.key, self.command, self.path, self.headers["X-Ruby-Time"], nonce, _digest(body)
+            key, self.command, self.path, self.headers["X-Ruby-Time"], nonce, _digest(body)
         )
         if not hmac.compare_digest(expected, self.headers.get("X-Ruby-Sign", "")):
             return self._send(401, b"{}", nonce="")
@@ -651,7 +861,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         if nonce:
-            signature = _sign(self.server.host.key, "answer", nonce, str(status), _digest(body))
+            signature = _sign(self.key, "answer", nonce, str(status), _digest(body))
             self.send_header("X-Ruby-Sign", signature)
         self.end_headers()
         self.wfile.write(body)
@@ -705,7 +915,7 @@ def start_host(
     key = settings.get("key")
     if new_code or not isinstance(key, str) or len(key) != 64:
         key = secrets.token_hex(32)
-        _save_json(root / "host.json", {"key": key})
+        _save_json(root / "host.json", settings | {"key": key})
     try:
         server = _Server(("0.0.0.0", port), RemoteHost(root, key, notify))
     except OSError as exc:
@@ -731,14 +941,20 @@ def serve(root: Path, notify: Notify, *, new_code: bool = False) -> None:
     closed = threading.Event()
 
     def wait_for_app() -> None:
-        while sys.stdin.readline():
-            pass
+        while line := sys.stdin.readline():
+            with contextlib.suppress(ValueError, AttributeError):
+                order = json.loads(line)
+                server.host.decide(
+                    str(order.get("action")), str(order.get("ip") or ""), str(order.get("name"))
+                )
         closed.set()
 
     threading.Thread(target=wait_for_app, daemon=True).start()
     try:
         while not closed.wait(10):
             server.host.watch()
+            if server.host.requests:
+                server.host.report_access()  # Requests disappear when nobody waits any more.
     finally:
         server.host.stop()
         server.shutdown()
@@ -786,13 +1002,15 @@ class RemoteClient:
             "X-Ruby-Nonce": nonce,
             "X-Ruby-Sign": _sign(self.peer["key"], method, path, sent, nonce, _digest(body)),
         }
+        if device := self.peer.get("device"):
+            headers["X-Ruby-Device"] = device
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         answer = response.read()
         if response.status == 401:
             raise RemoteError(
-                f"„{self.peer['name']}“ lehnt die Verbindung ab. Wahrscheinlich gibt es dort einen "
-                "neuen Kopplungscode. Bitte neu verbinden."
+                f"„{self.peer['name']}“ lehnt die Verbindung ab. Wahrscheinlich wurde dort die "
+                "Erlaubnis entfernt oder ein neuer Code erstellt. Bitte neu verbinden."
             )
         expected = _sign(self.peer["key"], "answer", nonce, str(response.status), _digest(answer))
         if not hmac.compare_digest(expected, response.headers.get("X-Ruby-Sign", "")):

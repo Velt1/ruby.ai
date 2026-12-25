@@ -3,7 +3,7 @@
 use crate::engine::EngineLocator;
 use crate::jobs::kill_process_tree;
 use serde_json::Value;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter};
 struct Host {
     child: Child,
     // The worker stops by itself once this pipe closes, even if the app crashes.
-    _stdin: Option<ChildStdin>,
+    stdin: Option<ChildStdin>,
     info: Value,
 }
 
@@ -54,7 +54,7 @@ impl Sharing {
                     continue;
                 };
                 match event.get("type").and_then(Value::as_str) {
-                    Some("host_job") => {
+                    Some("host_job" | "host_access") => {
                         let _ = app.emit("ruby://host-event", event);
                     }
                     _ => {
@@ -68,7 +68,7 @@ impl Sharing {
             Ok(info) if info.get("type").and_then(Value::as_str) == Some("host_ready") => {
                 *guard = Some(Host {
                     child,
-                    _stdin: stdin,
+                    stdin,
                     info: info.clone(),
                 });
                 return Ok(info);
@@ -83,6 +83,21 @@ impl Sharing {
         kill_process_tree(child.id());
         let _ = child.wait();
         Err(failure)
+    }
+
+    /// Pass on which devices may compute here.
+    pub fn send(&self, order: &Value) -> Result<(), String> {
+        let mut guard = self
+            .host
+            .lock()
+            .map_err(|_| "Sharing state lock poisoned".to_string())?;
+        let stdin = guard
+            .as_mut()
+            .and_then(|host| host.stdin.as_mut())
+            .ok_or_else(|| "Die Freigabe ist nicht eingeschaltet.".to_string())?;
+        writeln!(stdin, "{order}")
+            .and_then(|()| stdin.flush())
+            .map_err(|err| format!("Die Freigabe antwortet nicht: {err}"))
     }
 
     pub fn stop(&self) {

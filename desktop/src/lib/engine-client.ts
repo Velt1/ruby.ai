@@ -4,9 +4,11 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   DiagnosticsPayload,
   DiagnosticsResult,
+  DiscoveredPcs,
   EngineInfo,
   ExportEstimate,
   ExportPayload,
+  HostAccessEvent,
   HostJobEvent,
   InterruptedExport,
   JobEvent,
@@ -29,9 +31,21 @@ export interface EngineClient {
   startSharing(newCode: boolean): Promise<SharingInfo>;
   stopSharing(): Promise<void>;
   /** Without arguments, returns the PC that is paired already. */
-  pairPc(options?: { code?: string; forget?: boolean }): Promise<PairedPc | null>;
+  pairPc(options?: {
+    code?: string;
+    device?: string;
+    forget?: boolean;
+  }): Promise<PairedPc | null>;
+  discoverPcs(): Promise<DiscoveredPcs>;
+  manageDevice(
+    action: "list" | "allow" | "deny" | "remove",
+    ip?: string,
+    name?: string
+  ): Promise<void>;
   cancelRemoteJob(jobId: string): Promise<void>;
-  subscribeHostEvents(handler: (event: HostJobEvent) => void): Promise<UnlistenFn>;
+  subscribeHostEvents(
+    handler: (event: HostJobEvent | HostAccessEvent) => void
+  ): Promise<UnlistenFn>;
   getEngineInfo(): Promise<EngineInfo>;
   runDiagnostics(payload: DiagnosticsPayload): Promise<DiagnosticsResult>;
   checkResources(performance: boolean): Promise<ResourceWarning[]>;
@@ -116,16 +130,34 @@ export class TauriEngineClient implements EngineClient {
     await invoke("stop_sharing");
   }
 
-  async pairPc(options: { code?: string; forget?: boolean } = {}): Promise<PairedPc | null> {
+  async pairPc(
+    options: { code?: string; device?: string; forget?: boolean } = {}
+  ): Promise<PairedPc | null> {
     return invoke<PairedPc | null>("pair_pc", options);
+  }
+
+  async discoverPcs(): Promise<DiscoveredPcs> {
+    return invoke<DiscoveredPcs>("discover_pcs");
+  }
+
+  async manageDevice(
+    action: "list" | "allow" | "deny" | "remove",
+    ip?: string,
+    name?: string
+  ): Promise<void> {
+    await invoke("manage_device", { action, ip, name });
   }
 
   async cancelRemoteJob(jobId: string): Promise<void> {
     await invoke("cancel_remote_job", { jobId });
   }
 
-  async subscribeHostEvents(handler: (event: HostJobEvent) => void): Promise<UnlistenFn> {
-    return listen<HostJobEvent>("ruby://host-event", (ev) => handler(ev.payload));
+  async subscribeHostEvents(
+    handler: (event: HostJobEvent | HostAccessEvent) => void
+  ): Promise<UnlistenFn> {
+    return listen<HostJobEvent | HostAccessEvent>("ruby://host-event", (ev) =>
+      handler(ev.payload)
+    );
   }
 
   async probeVideo(

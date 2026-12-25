@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Check, Copy, Link2, Loader2, MonitorUp, RefreshCw, Unlink } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, Copy, Link2, Loader2, MonitorUp, RefreshCw, Unlink, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,7 +21,23 @@ interface RemotePcCardProps {
 export function RemotePcCard({ remote, isJobRunning, disabled }: RemotePcCardProps) {
   const [code, setCode] = useState("");
   const [copied, setCopied] = useState(false);
-  const { sharing, sharingBusy, hostJobs, peer, pairing } = remote;
+  const [asking, setAsking] = useState<string | null>(null);
+  const { sharing, sharingBusy, hostJobs, access, peer, pairing, found, searching, search } =
+    remote;
+
+  useEffect(() => {
+    if (!disabled) void search();
+  }, [disabled, search]);
+
+  const pcs = found?.pcs ?? [];
+  const sharedPcs = pcs.filter((pc) => pc.shares);
+  const addable = pcs.filter((pc) => !access.allowed.some((device) => device.ip === pc.ip));
+
+  const connectTo = async (ip: string) => {
+    setAsking(ip);
+    await remote.connect({ device: ip });
+    setAsking(null);
+  };
 
   const copy = async () => {
     if (!sharing) return;
@@ -35,7 +51,7 @@ export function RemotePcCard({ remote, isJobRunning, disabled }: RemotePcCardPro
   };
 
   const connect = async () => {
-    if (await remote.connect(code)) setCode("");
+    if (await remote.connect({ code })) setCode("");
   };
 
   return (
@@ -54,8 +70,81 @@ export function RemotePcCard({ remote, isJobRunning, disabled }: RemotePcCardPro
           </div>
           {sharing ? (
             <>
+              {access.firewall_blocked && (
+                <p className="text-destructive">
+                  Die Windows-Firewall blockiert ruby.ai. Bitte in den Windows-Einstellungen unter
+                  „Eine App durch die Firewall zulassen“ den Eintrag „python.exe“ erlauben.
+                </p>
+              )}
+              {access.requests.map((device) => (
+                <div
+                  key={device.ip}
+                  className="flex flex-wrap items-center gap-2 rounded-md border border-primary/50 bg-primary/10 p-2"
+                >
+                  <span className="min-w-0 flex-1">
+                    <strong>{device.name}</strong> möchte hier rechnen.
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => void remote.manageDevice("allow", device.ip, device.name)}
+                  >
+                    Erlauben
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => void remote.manageDevice("deny", device.ip)}
+                  >
+                    Ablehnen
+                  </Button>
+                </div>
+              ))}
+              {(access.allowed.length > 0 || addable.length > 0) && (
+                <div className="space-y-1">
+                  <p className="text-muted-foreground">PCs in deinem Tailscale-Netz:</p>
+                  {access.allowed.map((device) => (
+                    <div key={device.ip} className="flex h-7 items-center gap-2">
+                      <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      <span className="min-w-0 flex-1 truncate" title={device.ip}>
+                        {device.name} darf hier rechnen
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-6 w-6"
+                        title="Erlaubnis entfernen"
+                        onClick={() => void remote.manageDevice("remove", device.ip)}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                  {addable.map((pc) => (
+                    <div key={pc.ip} className="flex h-7 items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate pl-[22px]" title={pc.ip}>
+                        {pc.name}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => void remote.manageDevice("allow", pc.ip, pc.name)}
+                      >
+                        Erlauben
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
               <p className="text-muted-foreground">
-                Schick diesen Code nur an die Person, die hier rechnen darf:
+                Für alle anderen PCs gilt dieser Code. Schick ihn nur an Personen, die hier rechnen
+                dürfen:
               </p>
               <div className="flex gap-1.5">
                 <Input readOnly value={sharing.code} className="font-mono text-[11px]" />
@@ -171,8 +260,56 @@ export function RemotePcCard({ remote, isJobRunning, disabled }: RemotePcCardPro
             </>
           ) : (
             <>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-muted-foreground">
+                  {searching
+                    ? "Suche PCs in deinem Tailscale-Netz…"
+                    : sharedPcs.length > 0
+                      ? "In deinem Tailscale-Netz gefunden:"
+                      : found?.tailscale
+                        ? "Kein freigegebener PC in deinem Tailscale-Netz gefunden."
+                        : "Ohne Tailscale geht es nur mit einem Code."}
+                </p>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 shrink-0"
+                  title="Noch einmal suchen"
+                  disabled={disabled || searching}
+                  onClick={() => void search()}
+                >
+                  <RefreshCw className={searching ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+                </Button>
+              </div>
+              {sharedPcs.map((pc) => (
+                <div key={pc.ip} className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate font-medium" title={pc.ip}>
+                    {pc.name}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-8 gap-1.5 text-xs"
+                    disabled={disabled || pairing}
+                    onClick={() => void connectTo(pc.ip)}
+                  >
+                    {asking === pc.ip ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Link2 className="h-3.5 w-3.5" />
+                    )}
+                    Verbinden
+                  </Button>
+                </div>
+              ))}
+              {asking && (
+                <p className="text-muted-foreground">
+                  Warte, bis auf dem anderen PC jemand auf „Erlauben“ klickt…
+                </p>
+              )}
               <p className="text-muted-foreground">
-                Füge den Code ein, den der andere PC unter „Diesen PC freigeben“ anzeigt.
+                Oder füge den Code ein, den der andere PC unter „Diesen PC freigeben“ anzeigt:
               </p>
               <form
                 className="flex gap-1.5"
@@ -193,12 +330,12 @@ export function RemotePcCard({ remote, isJobRunning, disabled }: RemotePcCardPro
                   className="h-9 shrink-0 gap-1.5 text-xs"
                   disabled={disabled || pairing || !code.trim()}
                 >
-                  {pairing ? (
+                  {pairing && !asking ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Link2 className="h-3.5 w-3.5" />
                   )}
-                  {pairing ? "Verbinde…" : "Verbinden"}
+                  {pairing && !asking ? "Verbinde…" : "Verbinden"}
                 </Button>
               </form>
             </>

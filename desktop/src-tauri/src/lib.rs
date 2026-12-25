@@ -169,14 +169,34 @@ async fn stop_sharing(state: State<'_, AppState>) -> Result<(), String> {
         .map_err(|err| format!("Sharing task failed: {err}"))
 }
 
+/// Allow, refuse, or remove a device; `list` only reports the current state.
+#[tauri::command]
+async fn manage_device(
+    state: State<'_, AppState>,
+    action: String,
+    ip: Option<String>,
+    name: Option<String>,
+) -> Result<(), String> {
+    state
+        .sharing
+        .send(&json!({ "action": action, "ip": ip, "name": name }))
+}
+
+/// Look for PCs in the Tailscale network that share their power.
+#[tauri::command]
+async fn discover_pcs(state: State<'_, AppState>) -> Result<Value, String> {
+    run_bridge(state, "discover", json!({})).await
+}
+
 /// Connect to the PC of a pairing code, forget it, or return the connected one.
 #[tauri::command]
 async fn pair_pc(
     state: State<'_, AppState>,
     code: Option<String>,
+    device: Option<String>,
     forget: Option<bool>,
 ) -> Result<Value, String> {
-    run_bridge(state, "pair", json!({ "code": code, "forget": forget })).await
+    run_bridge(state, "pair", json!({ "code": code, "device": device, "forget": forget })).await
 }
 
 /// Stop the part of a cancelled job that runs on the paired PC.
@@ -475,6 +495,8 @@ pub fn run() {
             start_sharing,
             stop_sharing,
             pair_pc,
+            manage_device,
+            discover_pcs,
             cancel_remote_job,
             probe_video,
             analyze_video,

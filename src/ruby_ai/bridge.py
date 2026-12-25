@@ -1062,14 +1062,23 @@ def _handle_compare(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
 
 def _handle_pair(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     """Connect to the PC of a pairing code, forget it, or tell which one is connected."""
-    from ruby_ai.remote import load_peer, pair, unpair
+    from ruby_ai.remote import load_peer, pair, pair_device, unpair
 
     if payload.get("forget"):
         unpair(_remote_dir())
     if code := payload.get("code"):
         pair(_remote_dir(), str(code))
+    if device := payload.get("device"):
+        pair_device(_remote_dir(), str(device))
     peer = load_peer(_remote_dir())
     emitter.emit("result", data={"name": peer["name"]} if peer else None)
+
+
+def _handle_discover(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    del payload
+    from ruby_ai.remote import discover
+
+    emitter.emit("result", data=discover())
 
 
 def _handle_remote_cancel(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
@@ -1088,6 +1097,7 @@ BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "interrupted": _handle_interrupted,
     "compare": _handle_compare,
     "pair": _handle_pair,
+    "discover": _handle_discover,
     "remote_cancel": _handle_remote_cancel,
     "probe": _handle_probe,
     "analyze": _handle_analyze,

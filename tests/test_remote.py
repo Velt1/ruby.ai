@@ -208,3 +208,75 @@ def test_only_one_export_at_a_time(tmp_path: Path) -> None:
     assert entered.wait(5)
     thread.join()
     assert waited == [True]
+
+
+@pytest.fixture
+def tailnet(paired, monkeypatch):
+    """Treat this computer as a device in a Tailscale network."""
+    host, peer, _ = paired
+    monkeypatch.setattr(remote, "_TAILSCALE", remote.ipaddress.ip_network("127.0.0.0/8"))
+    monkeypatch.setattr(remote, "DEFAULT_PORT", peer["port"])
+    monkeypatch.setattr(
+        remote,
+        "tailscale_pcs",
+        lambda: [
+            {"name": "Bruder", "ip": "127.0.0.1", "online": True},
+            {"name": "Aus", "ip": "127.0.0.9", "online": False},
+        ],
+    )
+    notes: list[dict] = []
+    host.notify = lambda kind, **data: notes.append(data) if kind == "host_access" else None
+    return host, notes
+
+
+def test_device_is_found_and_allowed_without_code(tmp_path: Path, tailnet) -> None:
+    host, notes = tailnet
+    pcs = remote.discover()["pcs"]
+    assert [(pc["name"], pc["shares"]) for pc in pcs] == [("Bruder", True), ("Aus", False)]
+
+    result: list[dict] = []
+    root = tmp_path / "other"
+    thread = threading.Thread(target=lambda: result.append(remote.pair_device(root, "127.0.0.1")))
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not notes:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert notes[-1]["requests"] == [{"ip": "127.0.0.1", "name": "Bruder"}]
+    assert not result, "connected without permission"
+    host.decide("allow", "127.0.0.1", "Bruder")
+    thread.join(timeout=10)
+    assert result and result[0]["key"] != host.key
+    assert notes[-1] | {"firewall_blocked": None} == {
+        "allowed": [{"ip": "127.0.0.1", "name": "Bruder"}],
+        "requests": [],
+        "firewall_blocked": None,
+    }
+
+    # The permission survives a restart and can be taken back for this device alone.
+    again = remote.RemoteHost(host.root, host.key, lambda *_a, **_k: None)
+    assert "127.0.0.1" in again.devices
+    host.decide("remove", "127.0.0.1", "")
+    with pytest.raises(remote.RemoteError, match="lehnt die Verbindung ab"):
+        remote.RemoteClient(result[0]).hello()
+
+
+def test_refused_device_is_told_so(tmp_path: Path, tailnet) -> None:
+    host, _ = tailnet
+    host.ask_for_access("127.0.0.1")
+    host.decide("deny", "127.0.0.1", "")
+    with pytest.raises(remote.RemoteError, match="abgelehnt"):
+        remote.pair_device(tmp_path / "other", "127.0.0.1")
+    assert not host.devices
+
+
+def test_only_tailscale_devices_may_ask(tmp_path: Path, paired, monkeypatch) -> None:
+    host, peer, _ = paired
+    monkeypatch.setattr(remote, "DEFAULT_PORT", peer["port"])
+    for method, path in (("POST", "/pair"), ("GET", "/about"), ("GET", "/hello")):
+        with pytest.raises(OSError, match="unexpected answer"):
+            remote._ask("127.0.0.1", method, path, timeout=3)
+    host.decide("allow", "192.168.1.5", "x")
+    assert not host.devices and not host.requests
+    with pytest.raises(remote.RemoteError, match="keine Tailscale-Adresse"):
+        remote.pair_device(tmp_path, "192.168.1.5")

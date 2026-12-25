@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import { engineClient } from "@/lib/engine-client";
-import type { HostJobEvent, PairedPc, SharingInfo } from "@/lib/types";
+import type {
+  DiscoveredPcs,
+  HostAccessEvent,
+  HostJobEvent,
+  PairedPc,
+  SharingInfo,
+} from "@/lib/types";
 
 const SHARE_KEY = "ruby-ai.share-pc";
 const USE_KEY = "ruby-ai.use-remote-pc";
+
+const NO_ACCESS: HostAccessEvent = {
+  type: "host_access",
+  allowed: [],
+  requests: [],
+  firewall_blocked: false,
+};
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -13,6 +26,9 @@ export function useRemotePc(engineReady: boolean) {
   const [sharingBusy, setSharingBusy] = useState(false);
   const [sharingError, setSharingError] = useState<string | null>(null);
   const [hostJobs, setHostJobs] = useState<HostJobEvent[]>([]);
+  const [access, setAccess] = useState(NO_ACCESS);
+  const [found, setFound] = useState<DiscoveredPcs | null>(null);
+  const [searching, setSearching] = useState(false);
   const [peer, setPeer] = useState<PairedPc | null>(null);
   const [pairing, setPairing] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
@@ -24,6 +40,7 @@ export function useRemotePc(engineReady: boolean) {
     try {
       setSharing(await engineClient.startSharing(newCode));
       localStorage.setItem(SHARE_KEY, "1");
+      await engineClient.manageDevice("list");
     } catch (err) {
       setSharing(null);
       setSharingError(message(err));
@@ -40,6 +57,7 @@ export function useRemotePc(engineReady: boolean) {
       await engineClient.stopSharing();
       setSharing(null);
       setHostJobs([]);
+      setAccess(NO_ACCESS);
     } catch (err) {
       setSharingError(message(err));
     } finally {
@@ -61,12 +79,17 @@ export function useRemotePc(engineReady: boolean) {
     let mounted = true;
     let unlisten: (() => void) | undefined;
     void engineClient
-      .subscribeHostEvents((job) =>
+      .subscribeHostEvents((event) => {
+        if (event.type === "host_access") {
+          setAccess(event);
+          return;
+        }
         setHostJobs((prev) => {
-          const others = prev.filter((item) => item.id !== job.id);
-          return job.state === "waiting" || job.state === "running" ? [...others, job] : others;
-        })
-      )
+          const others = prev.filter((item) => item.id !== event.id);
+          const active = event.state === "waiting" || event.state === "running";
+          return active ? [...others, event] : others;
+        });
+      })
       .then((fn) => {
         if (mounted) unlisten = fn;
         else fn();
@@ -83,12 +106,35 @@ export function useRemotePc(engineReady: boolean) {
     setWanted(use);
   }, []);
 
+  const search = useCallback(async () => {
+    setSearching(true);
+    try {
+      setFound(await engineClient.discoverPcs());
+    } catch {
+      setFound(null);
+    } finally {
+      setSearching(false);
+    }
+  }, []);
+
+  const manageDevice = useCallback(
+    async (action: "allow" | "deny" | "remove", ip: string, name?: string) => {
+      setSharingError(null);
+      try {
+        await engineClient.manageDevice(action, ip, name);
+      } catch (err) {
+        setSharingError(message(err));
+      }
+    },
+    []
+  );
+
   const connect = useCallback(
-    async (code: string) => {
+    async (target: { code: string } | { device: string }) => {
       setPairing(true);
       setPairError(null);
       try {
-        setPeer(await engineClient.pairPc({ code }));
+        setPeer(await engineClient.pairPc(target));
         setUseRemote(true);
         return true;
       } catch (err) {
@@ -116,6 +162,11 @@ export function useRemotePc(engineReady: boolean) {
     sharingBusy,
     sharingError,
     hostJobs,
+    access,
+    manageDevice,
+    found,
+    searching,
+    search,
     share,
     stopSharing,
     peer,

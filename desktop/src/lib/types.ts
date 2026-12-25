@@ -263,7 +263,31 @@ export interface SharingInfo {
   tailscale: boolean;
 }
 
+export interface AllowedDevice {
+  ip: string;
+  name: string;
+}
+
+export interface TailscalePc extends AllowedDevice {
+  online: boolean;
+  /** ruby.ai runs there and shares its graphics card. */
+  shares: boolean;
+}
+
+export interface DiscoveredPcs {
+  tailscale: boolean;
+  pcs: TailscalePc[];
+}
+
+export interface HostAccessEvent {
+  type: "host_access";
+  allowed: AllowedDevice[];
+  requests: AllowedDevice[];
+  firewall_blocked: boolean;
+}
+
 export interface HostJobEvent {
+  type: "host_job";
   id: string;
   client: string;
   name: string;
