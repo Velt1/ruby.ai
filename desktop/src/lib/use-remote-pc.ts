@@ -5,6 +5,7 @@ import type {
   HostAccessEvent,
   HostJobEvent,
   PairedPc,
+  ReceivedReport,
   SharingInfo,
 } from "@/lib/types";
 
@@ -27,12 +28,17 @@ export function useRemotePc(engineReady: boolean) {
   const [sharingError, setSharingError] = useState<string | null>(null);
   const [hostJobs, setHostJobs] = useState<HostJobEvent[]>([]);
   const [access, setAccess] = useState(NO_ACCESS);
+  const [reports, setReports] = useState<ReceivedReport[]>([]);
   const [found, setFound] = useState<DiscoveredPcs | null>(null);
   const [searching, setSearching] = useState(false);
   const [peer, setPeer] = useState<PairedPc | null>(null);
   const [pairing, setPairing] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [wanted, setWanted] = useState(() => localStorage.getItem(USE_KEY) === "1");
+
+  const loadReports = useCallback(async () => {
+    setReports(await engineClient.listReports().catch(() => []));
+  }, []);
 
   const share = useCallback(async (newCode = false) => {
     setSharingBusy(true);
@@ -69,11 +75,12 @@ export function useRemotePc(engineReady: boolean) {
   useEffect(() => {
     if (!engineReady) return;
     if (localStorage.getItem(SHARE_KEY) === "1") void share();
+    void loadReports();
     engineClient
       .pairPc()
       .then(setPeer)
       .catch(() => {});
-  }, [engineReady, share]);
+  }, [engineReady, share, loadReports]);
 
   useEffect(() => {
     let mounted = true;
@@ -82,6 +89,10 @@ export function useRemotePc(engineReady: boolean) {
       .subscribeHostEvents((event) => {
         if (event.type === "host_access") {
           setAccess(event);
+          return;
+        }
+        if (event.type === "host_report") {
+          void loadReports();
           return;
         }
         setHostJobs((prev) => {
@@ -99,7 +110,7 @@ export function useRemotePc(engineReady: boolean) {
       mounted = false;
       unlisten?.();
     };
-  }, []);
+  }, [loadReports]);
 
   const setUseRemote = useCallback((use: boolean) => {
     localStorage.setItem(USE_KEY, use ? "1" : "0");
@@ -163,6 +174,8 @@ export function useRemotePc(engineReady: boolean) {
     sharingError,
     hostJobs,
     access,
+    reports,
+    loadReports,
     manageDevice,
     found,
     searching,

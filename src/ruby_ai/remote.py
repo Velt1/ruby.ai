@@ -5,7 +5,8 @@ the same secret key from the pairing code. Every request and every answer is sig
 strangers in the same network can neither start exports nor pretend to be the paired PC. The
 transfer itself is not encrypted; between two homes, Tailscale takes care of that.
 
-A paired PC can only upload videos, start exports with checked settings, and fetch their results.
+A paired PC can only upload videos, start exports with checked settings, fetch their results, and
+leave a diagnosis of its own speed.
 """
 
 from __future__ import annotations
@@ -51,6 +52,8 @@ _LOST_CLIENT_SEC = 600.0
 _LOST_HOST_SEC = 300.0
 _KEEP_FILES_SEC = 24 * 3600
 _ASK_SEC = 120.0
+_MAX_REPORT_BYTES = 1024**2
+_KEEP_REPORTS = 20
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 _INPUT_NAME = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{3,4}")
 _JOB_ID = re.compile(r"[0-9a-f]{24}")
@@ -189,6 +192,54 @@ def pair(root: Path, code: str) -> dict[str, Any]:
 
 def unpair(root: Path) -> None:
     (root / "peer.json").unlink(missing_ok=True)
+
+
+# --- Diagnoses -----------------------------------------------------------------------------------
+
+
+def send_report(peer: dict[str, Any] | None, text: str) -> str:
+    """Hand a finished diagnosis to the paired PC and return its name."""
+    if peer is None:
+        raise RemoteError("Es ist kein anderer PC verbunden.")
+    client = RemoteClient(peer, patience=20.0)
+    client.call("POST", "/reports", {"client": socket.gethostname(), "report": json.loads(text)})
+    return str(peer["name"])
+
+
+def report_path(folder: Path, name: str) -> Path:
+    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{8}", name):
+        raise ValueError("Invalid report name")
+    return folder / f"{name}.json"
+
+
+def read_report(path: Path) -> dict[str, Any]:
+    data = _load_json(path)
+    if data is None or not isinstance(data.get("report"), dict):
+        raise RemoteError("Diese Diagnose gibt es nicht mehr.")
+    return data
+
+
+def checked_findings(report: dict[str, Any]) -> list[dict[str, str]]:
+    """Take over only findings that the app can show."""
+    found = report.get("findings")
+    return [
+        {key: str(item.get(key) or "") for key in ("status", "title", "detail")}
+        for item in (found if isinstance(found, list) else [])
+        if isinstance(item, dict) and item.get("status") in {"error", "warning", "info"}
+    ]
+
+
+def list_reports(folder: Path) -> list[dict[str, str]]:
+    """Return the received diagnoses, newest first."""
+    names = sorted((path.stem for path in folder.glob("*.json")), reverse=True)
+    return [
+        {
+            "name": name,
+            "client": str((_load_json(folder / f"{name}.json") or {}).get("client") or ""),
+            "created": f"{name[6:8]}.{name[4:6]}.{name[:4]}, {name[9:11]}:{name[11:13]} Uhr",
+        }
+        for name in names
+    ]
 
 
 # --- Tailscale -----------------------------------------------------------------------------------
@@ -503,6 +554,20 @@ class RemoteHost:
         with path.open("rb") as handle:
             handle.seek(max(0, offset))
             return handle.read(CHUNK_BYTES)
+
+    def save_report(self, data: Any) -> None:
+        """Keep the diagnosis of a paired PC until the owner of this PC has read it."""
+        if not isinstance(data, dict) or not isinstance(data.get("report"), dict):
+            raise RemoteError("Die Diagnose ist unvollständig angekommen.")
+        folder = self.root / "reports"
+        client = str(data.get("client") or "Anderer PC")[:60]
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
+        _save_json(report_path(folder, name), {"client": client, "report": data["report"]})
+        for old in list_reports(folder)[_KEEP_REPORTS:]:
+            path = report_path(folder, old["name"])
+            path.unlink(missing_ok=True)
+            path.with_suffix(".own").unlink(missing_ok=True)
+        self.notify("host_report", client=client)
 
     def clean_up(self) -> None:
         """Delete videos and results of other people after a day."""
@@ -882,6 +947,11 @@ class _Handler(BaseHTTPRequestHandler):
             case ["PUT", "inputs", name]:
                 size, offset = int(query["size"]), int(query["offset"])
                 return {"offset": host.write_input(name, size, offset, body)}
+            case ["POST", "reports"]:
+                if len(body) > _MAX_REPORT_BYTES:
+                    raise RemoteError("Die Diagnose ist zu groß.")
+                host.save_report(json.loads(body))
+                return {}
             case ["POST", "jobs"]:
                 return {"id": host.create_job(json.loads(body)).id}
             case ["DELETE", "client-jobs", client_job]:

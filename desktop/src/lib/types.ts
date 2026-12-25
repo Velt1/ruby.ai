@@ -286,6 +286,11 @@ export interface HostAccessEvent {
   firewall_blocked: boolean;
 }
 
+export interface HostReportEvent {
+  type: "host_report";
+  client: string;
+}
+
 export interface HostJobEvent {
   type: "host_job";
   id: string;
@@ -336,14 +341,48 @@ export interface DiagnosticsPayload {
   app: Record<string, unknown>;
   jobs: Record<string, unknown>[];
   job_running: boolean;
+  /** Export a test video and measure every component; takes a few minutes. */
+  deep?: boolean;
+  /** Hand the finished report to the paired PC. */
+  send?: boolean;
+  performance?: boolean;
   /** Paths and file names that must not appear in the report. */
   private: string[];
+}
+
+export interface DiagnosticsFinding {
+  status: "error" | "warning" | "info";
+  title: string;
+  detail: string;
 }
 
 export interface DiagnosticsResult {
   path: string;
   text: string;
-  findings: { status: "error" | "warning" | "info"; title: string; detail: string }[];
+  findings: DiagnosticsFinding[];
+  sent_to?: string;
+  send_error?: string;
+}
+
+/** A diagnosis that a paired PC sent here. */
+export interface ReceivedReport {
+  name: string;
+  client: string;
+  created: string;
+}
+
+export interface OpenedReport {
+  name: string;
+  client: string;
+  path: string;
+  text: string;
+  findings: DiagnosticsFinding[];
+  /** `null` until the same test ran on this PC. */
+  comparison: {
+    summary: string;
+    /** `factor`: how many times faster this PC is. */
+    rows: { label: string; theirs: number; own: number; factor: number }[];
+  } | null;
 }
 
 export interface EnhanceJobResult {

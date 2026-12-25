@@ -10,6 +10,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { DiagnosticsCard } from "@/components/DiagnosticsCard";
+import { ReceivedReportsCard } from "@/components/ReceivedReportsCard";
 import { RemotePcCard } from "@/components/RemotePcCard";
 import { SystemCheckList } from "@/components/SystemCheckList";
 import { Badge } from "@/components/ui/badge";
@@ -39,7 +40,8 @@ interface ModelsDoctorViewProps {
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
   onRepairRuntime: () => void;
-  onRunDiagnostics: () => Promise<DiagnosticsResult>;
+  isLocalExportRunning: boolean;
+  onRunDiagnostics: (options: { deep: boolean; send: boolean }) => Promise<DiagnosticsResult>;
   onRevealPath: (path: string) => void;
 }
 
@@ -55,6 +57,7 @@ export function ModelsDoctorView({
   onCheckUpdates,
   onInstallUpdate,
   onRepairRuntime,
+  isLocalExportRunning,
   onRunDiagnostics,
   onRevealPath,
 }: ModelsDoctorViewProps) {
@@ -117,8 +120,18 @@ export function ModelsDoctorView({
           disabled={!engineInfo || updateBusy}
         />
 
+        <ReceivedReportsCard
+          reports={remotePc.reports}
+          isGpuBusy={isJobRunning}
+          disabled={!engineInfo || updateBusy}
+          onChanged={remotePc.loadReports}
+          onRevealPath={onRevealPath}
+        />
+
         <DiagnosticsCard
-          isJobRunning={isJobRunning}
+          isJobRunning={isLocalExportRunning}
+          isGpuBusy={isLocalExportRunning || remotePc.hostJobs.length > 0}
+          peerName={remotePc.peer?.name ?? null}
           disabled={!engineInfo || updateBusy}
           onRun={onRunDiagnostics}
           onRevealPath={onRevealPath}

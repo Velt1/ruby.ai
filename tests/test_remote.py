@@ -280,3 +280,60 @@ def test_only_tailscale_devices_may_ask(tmp_path: Path, paired, monkeypatch) -> 
     assert not host.devices and not host.requests
     with pytest.raises(remote.RemoteError, match="keine Tailscale-Adresse"):
         remote.pair_device(tmp_path, "192.168.1.5")
+
+
+def test_diagnosis_reaches_paired_pc_and_is_compared(tmp_path: Path, paired, monkeypatch) -> None:
+    host, _, notes = paired
+    speed = {"fps": 0.1}
+
+    def build(_config, *, request, deep, **_rest) -> dict:
+        assert deep
+        return {
+            "request": request,
+            "deep": {"export": dict(speed), "components": {"gpu_tflops": speed["fps"]}},
+            "findings": [
+                {"status": "info", "title": "T", "detail": "D"},
+                {"status": "<b>", "title": "x"},
+            ],
+        }
+
+    monkeypatch.setattr("ruby_ai.support_report.build_report", build)
+    ask = {"preset": "passthrough", "config": {"max_short_edge": 160}, "deep": True, "send": True}
+    data = _run("diagnose", ask)[-1]["data"]
+    assert data["sent_to"] == remote.load_peer(tmp_path / "client" / "remote")["name"]
+    assert any("client" in note and len(note) == 1 for note in notes)
+
+    # From here on, this process plays the PC that received the diagnosis.
+    monkeypatch.setattr("ruby_ai.bridge._remote_dir", lambda: host.root)
+    [entry] = _run("reports", {})[-1]["data"]
+    opened = _run("reports", {"open": entry["name"]})[-1]["data"]
+    assert opened["comparison"] is None
+    assert opened["findings"] == [{"status": "info", "title": "T", "detail": "D"}]
+    speed["fps"] = 0.4
+    measured = _run("reports", {"open": entry["name"], "measure": True})[-1]["data"]
+    assert measured["comparison"]["rows"][0]["factor"] == 4.0
+    assert _run("reports", {"open": entry["name"]})[-1]["data"]["comparison"]
+    assert _run("reports", {"open": "../host"})[-1]["type"] == "error"
+    _run("reports", {"open": entry["name"], "delete": True})
+    assert _run("reports", {})[-1]["data"] == []
+    assert not list((host.root / "reports").iterdir())
+
+
+def test_diagnosis_survives_lost_connection_and_host_limits_reports(
+    tmp_path: Path, paired, monkeypatch
+) -> None:
+    host, peer, _ = paired
+    monkeypatch.setattr("ruby_ai.support_report.build_report", lambda *_a, **_k: {"findings": []})
+    remote.unpair(tmp_path / "client" / "remote")
+    ask = {"preset": "passthrough", "send": True}
+    data = _run("diagnose", ask)[-1]["data"]
+    assert Path(data["path"]).is_file() and "kein anderer PC" in data["send_error"]
+
+    client = remote.RemoteClient(peer)
+    for wrong in ([], {"report": "x"}, {"client": "a" * remote._MAX_REPORT_BYTES, "report": {}}):
+        with pytest.raises(remote.RemoteError):
+            client.call("POST", "/reports", wrong)
+    monkeypatch.setattr(remote, "_KEEP_REPORTS", 2)
+    for _ in range(4):
+        client.call("POST", "/reports", {"client": "x", "report": {}})
+    assert len(remote.list_reports(host.root / "reports")) == 2

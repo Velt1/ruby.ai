@@ -927,16 +927,77 @@ def _handle_diagnose(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
     from ruby_ai.support_report import build_report, save_report
 
     _, config = _build_enhance_config(payload)
-    report = build_report(
-        config,
-        app=payload.get("app"),
-        jobs=payload.get("jobs"),
-        job_running=bool(payload.get("job_running")),
-        private=[str(item) for item in payload.get("private") or []],
+    deep = bool(payload.get("deep"))
+    request = {key: payload.get(key) for key in ("preset", "config", "performance")}
+    # A thorough test needs the graphics card for itself, just like a real export.
+    turn = (
+        _export_turn(emitter, "diagnose", performance=bool(payload.get("performance")))
+        if deep
+        else contextlib.nullcontext()
     )
+    with turn:
+        report = build_report(
+            config,
+            app=payload.get("app"),
+            jobs=payload.get("jobs"),
+            job_running=bool(payload.get("job_running")) and not deep,
+            private=[str(item) for item in payload.get("private") or []],
+            request=request,
+            deep=deep,
+        )
     path, text = save_report(report, _preview_cache_dir().parent / "diagnostics")
+    data = {"path": str(path), "text": text, "findings": report["findings"]}
+    if payload.get("send"):
+        from ruby_ai.remote import load_peer, send_report
+
+        try:
+            peer = load_peer(_remote_dir())
+            data["sent_to"] = send_report(peer, text)
+        except Exception as exc:  # The measured report must not get lost with the connection.
+            data["send_error"] = str(exc)
+    emitter.emit("result", data=data)
+
+
+def _handle_reports(payload: dict[str, Any], emitter: BridgeEmitter) -> None:
+    """List the diagnoses that paired PCs sent, open one, or repeat its test on this PC."""
+    from ruby_ai import remote
+    from ruby_ai.deep_diagnosis import compare_reports
+    from ruby_ai.support_report import build_report
+
+    folder = _remote_dir() / "reports"
+    name = payload.get("open")
+    if name is None:
+        emitter.emit("result", data=remote.list_reports(folder))
+        return
+    path = remote.report_path(folder, str(name))
+    if payload.get("delete"):
+        path.unlink(missing_ok=True)
+        path.with_suffix(".own").unlink(missing_ok=True)
+        emitter.emit("result", data=None)
+        return
+    received = remote.read_report(path)
+    theirs = received["report"]
+    own_path = path.with_suffix(".own")
+    if payload.get("measure"):
+        # The settings come from another PC, so only harmless ones are taken over.
+        request = remote.checked_payload(theirs.get("request"))
+        _, config = _build_enhance_config(request)
+        with _export_turn(emitter, "diagnose", performance=False):
+            own_path.write_text(
+                json.dumps(build_report(config, request=request, deep=True), default=str),
+                encoding="utf-8",
+            )
+    own = json.loads(own_path.read_text(encoding="utf-8")) if own_path.is_file() else None
     emitter.emit(
-        "result", data={"path": str(path), "text": text, "findings": report["findings"]}
+        "result",
+        data={
+            "name": path.stem,
+            "client": received["client"],
+            "path": str(path),
+            "text": json.dumps(theirs, ensure_ascii=False, indent=2),
+            "findings": remote.checked_findings(theirs),
+            "comparison": compare_reports(theirs, own) if own else None,
+        },
     )
 
 
@@ -1092,6 +1153,7 @@ def _handle_remote_cancel(payload: dict[str, Any], emitter: BridgeEmitter) -> No
 BRIDGE_COMMANDS: dict[str, BridgeCommandHandler] = {
     "info": _handle_info,
     "diagnose": _handle_diagnose,
+    "reports": _handle_reports,
     "preflight": _handle_preflight,
     "estimate": _handle_estimate,
     "interrupted": _handle_interrupted,

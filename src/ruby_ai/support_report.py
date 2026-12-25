@@ -513,6 +513,10 @@ def derive_findings(report: dict[str, Any]) -> list[dict[str, str]]:
             )
         else:
             add("info", "Grafikspeicher des Exports", f"Der Export belegt {used} MB.")
+    if report.get("deep"):
+        from ruby_ai.deep_diagnosis import deep_findings
+
+        findings += deep_findings(report)
     order = {"error": 0, "warning": 1, "info": 2}
     return sorted(findings, key=lambda item: order[item["status"]])
 
@@ -524,6 +528,8 @@ def build_report(
     jobs: list[dict[str, Any]] | None = None,
     job_running: bool = False,
     private: Iterable[str] = (),
+    request: dict[str, Any] | None = None,
+    deep: bool = False,
 ) -> dict[str, Any]:
     """Collect facts and measurements. A running job is only observed, never disturbed."""
     import torch
@@ -549,6 +555,7 @@ def build_report(
         "gpu_check": diagnose_gpu(hardware).to_payload(),
         "torch": {"version": torch.__version__, "cuda": torch.version.cuda},
         "settings": asdict(config),
+        "request": request,
         "jobs": jobs or [],
     }
     if job_running:
@@ -558,6 +565,10 @@ def build_report(
     else:
         report["model_test"] = guarded(lambda: _benchmark_model(config))
         report["ffmpeg_test"] = guarded(lambda: _benchmark_ffmpeg(config))
+        if deep:
+            from ruby_ai.deep_diagnosis import run_deep_tests
+
+            report["deep"] = run_deep_tests(config, guarded)
 
     names = [Path.home().name, os.environ.get("USERNAME"), os.environ.get("COMPUTERNAME")]
     report["findings"] = derive_findings(report)

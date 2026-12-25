@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -205,7 +206,10 @@ def _run_async_loop(
     progress: Progress,
     task_id: Any,
     on_progress: ProgressCallback | None,
+    stages: dict[str, float] | None = None,
 ) -> int:
+    clock = {} if stages is None else stages
+    clock.update(read=0.0, ai=0.0, save=0.0)
     queue_cap = max(4, config.batch_size * 2)
     decode_queue: queue.Queue[np.ndarray | bytearray | None] = queue.Queue(maxsize=queue_cap)
     encode_queue: queue.Queue[np.ndarray | bytearray | None] = queue.Queue(maxsize=queue_cap)
@@ -280,7 +284,10 @@ def _run_async_loop(
 
     def emit(items: list[np.ndarray | bytearray]) -> None:
         nonlocal frames_processed
+        begin = time.perf_counter()
         processed = _flush_batch(items, restorer, config)
+        done = time.perf_counter()
+        clock["ai"] += done - begin
         for frame in processed:
             if not put_item(encode_queue, frame):
                 with err_lock:
@@ -292,6 +299,7 @@ def _run_async_loop(
                     if detail
                     else "Encoder worker stopped unexpectedly"
                 )
+        clock["save"] += time.perf_counter() - done
         count = len(processed)
         frames_processed += count
         progress.update(task_id, advance=count)
@@ -300,7 +308,9 @@ def _run_async_loop(
 
     try:
         while True:
+            begin = time.perf_counter()
             item = get_item(decode_queue)
+            clock["read"] += time.perf_counter() - begin
             if item is None:
                 break
             batch.append(item)
@@ -373,8 +383,12 @@ def enhance_video(
     on_progress: ProgressCallback | None = None,
     on_status: StatusCallback | None = None,
     checkpoint: ExportCheckpoint | None = None,
+    stages: dict[str, float] | None = None,
 ) -> EnhanceResult:
-    """Run temporal pre-denoise, supersampling/upscaling, neural restoration, and encoding."""
+    """Run temporal pre-denoise, supersampling/upscaling, neural restoration, and encoding.
+
+    `stages` receives the seconds spent on reading, AI, and saving while the export runs.
+    """
     if on_status is not None:
         on_status("probe", "Prüfe Video-Metadaten…", input_path.name)
     info = probe_video(input_path)
@@ -514,7 +528,11 @@ def enhance_video(
                     f"Processing {target_w}x{target_h} [{device_label} | {active_codec}]",
                     total=total_frames,
                 )
-                loop_fn = _run_async_loop if config.async_io else _run_sync_loop
+                loop_fn = (
+                    partial(_run_async_loop, stages=stages)
+                    if config.async_io
+                    else _run_sync_loop
+                )
                 count = loop_fn(
                     decode_proc.proc.stdout,
                     encode_proc,

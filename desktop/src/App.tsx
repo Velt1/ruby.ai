@@ -858,7 +858,7 @@ export function App() {
     }
   };
 
-  const runDiagnostics = () => {
+  const runDiagnostics = ({ deep, send }: { deep: boolean; send: boolean }) => {
     const { preset, output_path, reference_path, ...config } = settings;
     const recent = jobs.slice(0, 5);
     return engineClient.runDiagnostics({
@@ -880,7 +880,11 @@ export function App() {
         tile_size: job.enhance_result?.effective_tile_size ?? null,
         error: job.error_message ?? null,
       })),
-      job_running: Boolean(runningJob),
+      // An export on the paired PC does not use this graphics card.
+      job_running: Boolean(runningJob && !runningJob.remote),
+      deep,
+      send,
+      performance: performanceMode,
       private: [
         output_path,
         reference_path,
@@ -985,6 +989,7 @@ export function App() {
                   if (!runningJob && remotePc.hostJobs.length === 0) void installUpdate();
                 }}
                 onRepairRuntime={repairRuntime}
+                isLocalExportRunning={Boolean(runningJob && !runningJob.remote)}
                 onRunDiagnostics={runDiagnostics}
                 onRevealPath={(p) => void handleRevealPath(p)}
               />

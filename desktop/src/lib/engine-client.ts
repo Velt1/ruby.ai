@@ -10,11 +10,14 @@ import type {
   ExportPayload,
   HostAccessEvent,
   HostJobEvent,
+  HostReportEvent,
   InterruptedExport,
   JobEvent,
   JobMode,
   OpenedComparison,
+  OpenedReport,
   PairedPc,
+  ReceivedReport,
   ResourceWarning,
   RuntimeProgressEvent,
   RuntimeStatus,
@@ -44,10 +47,14 @@ export interface EngineClient {
   ): Promise<void>;
   cancelRemoteJob(jobId: string): Promise<void>;
   subscribeHostEvents(
-    handler: (event: HostJobEvent | HostAccessEvent) => void
+    handler: (event: HostJobEvent | HostAccessEvent | HostReportEvent) => void
   ): Promise<UnlistenFn>;
   getEngineInfo(): Promise<EngineInfo>;
   runDiagnostics(payload: DiagnosticsPayload): Promise<DiagnosticsResult>;
+  listReports(): Promise<ReceivedReport[]>;
+  /** `measure` repeats the test on this PC first, so that both can be compared. */
+  openReport(name: string, measure?: boolean): Promise<OpenedReport>;
+  deleteReport(name: string): Promise<void>;
   checkResources(performance: boolean): Promise<ResourceWarning[]>;
   estimateExports(payload: ExportPayload): Promise<ExportEstimate[]>;
   listInterrupted(discard?: string): Promise<InterruptedExport[]>;
@@ -99,6 +106,18 @@ export class TauriEngineClient implements EngineClient {
 
   async runDiagnostics(payload: DiagnosticsPayload): Promise<DiagnosticsResult> {
     return invoke<DiagnosticsResult>("run_diagnostics", { payload });
+  }
+
+  async listReports(): Promise<ReceivedReport[]> {
+    return invoke<ReceivedReport[]>("manage_reports", { payload: {} });
+  }
+
+  async openReport(name: string, measure = false): Promise<OpenedReport> {
+    return invoke<OpenedReport>("manage_reports", { payload: { open: name, measure } });
+  }
+
+  async deleteReport(name: string): Promise<void> {
+    await invoke("manage_reports", { payload: { open: name, delete: true } });
   }
 
   async checkResources(performance: boolean): Promise<ResourceWarning[]> {
@@ -153,9 +172,9 @@ export class TauriEngineClient implements EngineClient {
   }
 
   async subscribeHostEvents(
-    handler: (event: HostJobEvent | HostAccessEvent) => void
+    handler: (event: HostJobEvent | HostAccessEvent | HostReportEvent) => void
   ): Promise<UnlistenFn> {
-    return listen<HostJobEvent | HostAccessEvent>("ruby://host-event", (ev) =>
+    return listen<HostJobEvent | HostAccessEvent | HostReportEvent>("ruby://host-event", (ev) =>
       handler(ev.payload)
     );
   }

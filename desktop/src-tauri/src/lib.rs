@@ -123,6 +123,12 @@ async fn run_diagnostics(state: State<'_, AppState>, payload: Value) -> Result<V
     run_bridge(state, "diagnose", payload).await
 }
 
+/// List received diagnoses, open or delete one, or repeat its test on this PC.
+#[tauri::command]
+async fn manage_reports(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    run_bridge(state, "reports", payload).await
+}
+
 /// Quick look at memory, power, and VRAM before an export starts.
 #[tauri::command]
 async fn check_resources(
@@ -488,6 +494,7 @@ pub fn run() {
             ensure_runtime_ready,
             get_engine_info,
             run_diagnostics,
+            manage_reports,
             check_resources,
             estimate_exports,
             list_interrupted,

@@ -54,7 +54,7 @@ impl Sharing {
                     continue;
                 };
                 match event.get("type").and_then(Value::as_str) {
-                    Some("host_job" | "host_access") => {
+                    Some("host_job" | "host_access" | "host_report") => {
                         let _ = app.emit("ruby://host-event", event);
                     }
                     _ => {
